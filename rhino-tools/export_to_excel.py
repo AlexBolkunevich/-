@@ -286,8 +286,39 @@ def object_length_m(obj_id, scale_len):
                         max_len = e_len
                         longest_edge = edge
 
-                # Запасной вариант - если прямых рёбер вообще нет (редкость), берём среди всех
+                # Запасной вариант - если прямых рёбер вообще нет (круглая труба/пруток
+                # БЕЗ ШВА: гладкая цилиндрическая грань, торцы - плоские круглые грани,
+                # ни одного прямого ребра в теле). Раньше здесь брали самое длинное ребро
+                # СРЕДИ ВСЕХ - а это как раз та ошибка, от которой предостерегает комментарий
+                # выше: для короткой толстой трубы длина окружности торца может оказаться
+                # больше длины самой трубы, и в качестве "длины" по факту возвращался бы
+                # периметр торца. Вместо этого ищем среди ВСЕХ плоских граней тела (обычно
+                # это и есть торцы) пару с максимальным расстоянием между центроидами -
+                # это и есть длина трубы по оси, независимо от формы кромки.
                 if longest_edge is None:
+                    flat_centroids = []
+                    for face in brep.Faces:
+                        try:
+                            if not face.IsPlanar(1e-6):
+                                continue
+                            amp = Rhino.Geometry.AreaMassProperties.Compute(face)
+                            if amp is not None:
+                                flat_centroids.append(amp.Centroid)
+                        except Exception:
+                            continue
+
+                    if len(flat_centroids) >= 2:
+                        best_dist = 0.0
+                        for i in range(len(flat_centroids)):
+                            for j in range(i + 1, len(flat_centroids)):
+                                d = flat_centroids[i].DistanceTo(flat_centroids[j])
+                                if d > best_dist:
+                                    best_dist = d
+                        if best_dist > 1e-9:
+                            return best_dist * scale_len
+
+                    # совсем запасной вариант (нет ни прямых рёбер, ни хотя бы двух
+                    # плоских граней) - как раньше, самое длинное ребро среди всех
                     for edge in brep.Edges:
                         e_len = edge.GetLength()
                         if e_len > max_len:
