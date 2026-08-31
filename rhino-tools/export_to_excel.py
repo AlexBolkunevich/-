@@ -1,0 +1,1049 @@
+# -*- coding: utf-8 -*-
+"""
+Rhino 8 macro: экспорт спецификации по слоям в Excel.
+
+ЧТО ДЕЛАЕТ:
+  Столбец № - Наименование        : имя слоя (все слои, кроме Point/Default/Свет)
+  Столбец   - Вес, кг             : слои Т, У, П, Дт (металл), Л (лист-металл),
+                                     Мп (монолитный поликарбонат), АКП (алюмокомпозит), Б (бетон)
+  Столбец   - Площадь, м2         : площадь объектов слоя (замкнутые плоские кривые/поверхности)
+  Столбец   - Длина, м.п.         : суммарная длина объектов слоя (для ВСЕХ слоёв)
+  Столбец   - Лазерная резка, м.п.: только для "листовых" слоёв Л/Мп/АКП - длина контура
+                                     (внешнего и всех внутренних - отверстия/вырезы) грани
+                                     детали с наибольшей площадью
+  Столбец   - Объём, м3           : фактический объём тела (в первую очередь для Б - бетон,
+                                     но считается для любого твёрдотельного объекта)
+
+  Таблица разбита на блоки, КАЖДЫЙ со своим итогом ("ИТОГО") сразу под блоком,
+  и отделён от следующего 1 пустой строкой. Порядок блоков:
+    1. Металл и прочее (Т/У/П/Л/Дт)   - без заливки
+    2. Д - доска                      (заливка бледно-зелёная)
+    3. АКП - алюмокомпозитная панель  (заливка бледно-красная)
+    4. Мп - монолитный поликарбонат   (заливка бледно-голубая)
+    5. Сл - светодиодная лента        (заливка бледно-жёлтая, только длина)
+    6. Б - бетон                      (заливка бледно-серая, вес по фактическому объёму тела)
+    7. Нераспознано - слои, чьё имя не подошло ни под один код категории
+       (заливка насыщенно-красная - сигнал "проверьте/переименуйте слой").
+       Раньше такие слои молча попадали в блок "Металл и прочее" и терялись
+       среди настоящих профилей - теперь всегда отдельным блоком в самом низу.
+  Шапка таблицы - бледно-оранжевая. Сквозная нумерация позиций в столбце "№".
+
+КАК ЗАПУСТИТЬ:
+  1. В Rhino 8 введите команду:  EditPythonScript
+  2. File > Open... выберите этот файл, либо просто вставьте его содержимое.
+  3. Нажмите Run (F5).
+  Либо повесьте на кнопку панели макрос:
+     ! _-RunPythonScript "C:\путь\до\export_to_excel.py"
+
+ТРЕБОВАНИЯ:
+  - Windows + установленный Microsoft Excel (используется COM-автоматизация).
+  - Объекты профилей (Т/У/П/Дт/Д) могут быть КРИВЫМИ (линия/полилиния по оси профиля)
+    ИЛИ объектами Extrusion (созданы через ExtrudeCrv/Pipe и т.п.), ИЛИ твердотельными
+    Polysurface (например, результат команды Pipe/BooleanUnion) - длина в этом случае
+    берётся по самому длинному ребру тела. Блок-вставки (Block Instance) поддерживаются
+    грубо (по диагонали габаритного бокса) - лучше их разбить (Explode) перед экспортом.
+  - Размеры/толщина зашиты в ИМЯ СЛОЯ, разделитель - любой нецифровой символ
+    ("x", "х", "*", "-" и т.п.), например:
+        "Т 20х2"        -> круглая труба: наружный диаметр 20 мм, стенка 2 мм
+        "Т 100x100x3"   -> кв./прямоуг. труба: сторона 100х100 мм, стенка 3 мм
+        "У 50х5"        -> равнополочный уголок: полка 50 мм, толщина 5 мм
+        "У 32x32x3"     -> уголок: полки 32х32 мм, толщина 3 мм
+        "П 40х4"        -> полоса: ширина 40 мм, толщина 4 мм
+        "Пр 12"         -> круглый пруток диаметром 12 мм
+        "Пр 20х20"      -> квадратный/прямоугольный пруток 20х20 мм
+        "Пф С8-0.5"     -> профлист - вес берётся из PROFLIST_WEIGHT_PER_M2 по ТОЧНОМУ имени слоя;
+        "Шв 10П"        -> швеллер №10, серия П (параллельные грани) - вес ТОЛЬКО из MANUAL_WEIGHTS,
+                           сечение сложное (со скруглениями), формулой не считается
+        "Триплекс 6+6"  -> многослойное стекло, толщина = сумма слоёв (6+6=12мм), плотность стекла
+                           если марки там нет - запасной расчёт: площадь x толщина x плотность x коэф.раскроя
+        "Л 2"           -> лист металл: толщина 2 мм
+        "Мп 10"         -> монолитный поликарбонат толщиной 10 мм
+        "АКП 4"         -> алюмокомпозитная панель толщиной 4 мм
+        "Дт 10"         -> двутавр №10 -> берётся из таблицы MANUAL_WEIGHTS (см. ниже)
+        "Д 40х100"      -> доска (только длина, для веса не используется)
+        "Сл ..."        -> светодиодная лента (только длина)
+        "Б ..."         -> бетон (вес по объёму тела)
+  - Для Л/Мп/АКП/Б вес считается по ФАКТИЧЕСКОМУ ОБЪЁМУ тела (если объект - солид) -
+    это точно и не зависит от толщины в имени слоя. Если объём недоступен (объект -
+    плоская кривая без толщины), для Л/Мп/АКП вес считается как площадь x толщина
+    (толщина берётся из имени слоя).
+  - РАСПОЗНАВАНИЕ КАТЕГОРИИ СЛОЯ: слой относится к категории, если его имя начинается
+    с кода категории (Т/У/П/Л/Б/Д/Дт/Мп/АКП/Сл), НАПИСАННОГО КИРИЛЛИЦЕЙ (можно полным
+    словом: "Труба...", "Лист...", "Доска...", "Бетон..." и т.п.) - ИЛИ с точно такого
+    же кода, набранного латинскими буквами-двойниками (T/А/K/M/P/C/H/O/E/X/Y и т.п.),
+    но ТОЛЬКО если сразу после кода идёт пробел, цифра или конец строки - это защищает
+    от случайного срабатывания на служебных слоях Rhino вроде "Tangents", "Text" и т.п.,
+    которые начинаются с похожей буквы, но не являются кодом категории.
+
+ВАЖНО - НАСТРОЙТЕ ПОД СЕБЯ:
+  - Плотности материалов (кг/м3) ниже - ориентировочные, уточните по факту материала:
+    сталь 7850, поликарбонат ~1200, АКП ~1500 (композит - сильно зависит от конструкции
+    панели, лучше проверить по паспорту), бетон ~2400 (зависит от марки).
+  - Формулы для трубы/уголка/полосы - приближённые (без радиусов скругления у уголка).
+    Для двутавра и для профилей, где числа не удалось распознать, вес берётся
+    из словаря MANUAL_WEIGHTS ниже - ЗАПОЛНИТЕ ЕГО реальными значениями кг/м из сортамента.
+  - Если какой-то слой не нашёл вес - в консоли Rhino появится предупреждение,
+    и в Excel по нему будет 0, чтобы это было заметно.
+"""
+
+import rhinoscriptsyntax as rs
+import Rhino
+import System
+import re
+import math
+
+# ======================= НАСТРОЙКИ (правьте под себя) =======================
+
+EXCLUDED_KEYWORDS = [u"point", u"poin", u"default", u"свет", u"light",
+                     u"tangents", u"curves", u"make2d"]
+
+STEEL_DENSITY = 7850.0
+STAINLESS_DENSITY = 7950.0  # нержавеющая сталь - слои с меткой "Н" после кода (Т/У/П/Пр/Л)
+POLYCARBONATE_DENSITY = 1200.0
+ACP_DENSITY = 1500.0
+CONCRETE_DENSITY = 2400.0
+GLASS_DENSITY = 2500.0  # триплекс/стекло
+
+MANUAL_WEIGHTS = {
+    # u"Дт 10": 9.46,
+    # u"Дт 12": 11.5,
+    u"Шв 10П": 8.59,   # ГОСТ 8240-97, швеллер с параллельными гранями, h=100 b=46 s=4.5 t=7.6
+    # u"Шв 12П": 10.4,
+    # u"Шв 16П": 14.2,
+    # u"Шв 20П": 18.4,
+    u"Уголок 70х5": 5.38,     # ГОСТ 8509-93, равнополочный (формула даёт ~5.30, без учёта радиусов)
+    u"Уголок 100х10": 15.1,   # ГОСТ 8509-93, равнополочный (формула даёт ~14.92)
+    # "Уголок 40х2" в стандартный ГОСТ 8509-93 не входит (мин. толщина для полки 40мм - 3мм) -
+    # похоже на гнутый тонкостенный профиль по другому ТУ, для него оставлена формула
+}
+
+# Вес профлиста, кг/м2 - ТОЧНОЕ имя слоя -> вес по паспорту производителя.
+# Это самый надёжный способ (учитывает реальный профиль/марку), заполните под свои листы.
+PROFLIST_WEIGHT_PER_M2 = {
+    # u"Пф С8-0.5": 4.8,
+    # u"Пф Н60-0.7": 8.0,
+}
+
+# Коэффициент раскроя для профлиста (запасной вариант, если марки нет в PROFLIST_WEIGHT_PER_M2):
+# реального металла на гофру уходит больше, чем плоская площадь - обычно 1.1-1.2
+PROFLIST_DEVELOP_COEF = 1.15
+
+# Рабочая (перекрываемая) ширина листа, мм - НЕ полная ширина, а с учётом нахлёста при монтаже.
+# Например для С8-1150 полная ширина 1150 мм, а рабочая обычно ~1100 мм.
+# Ключ - ТОЧНОЕ имя слоя. Если тут не найдётся - скрипт попробует угадать
+# по числу в диапазоне 500-1500 из имени слоя, иначе используется площадь по геометрии.
+PROFLIST_WORKING_WIDTH_MM = {
+    # u"Профлист С-8x0.5 1150-A (ECOSTEEL-01-Сосна-0,5)": 1100,
+}
+
+# Вес крепежа (болт/шайба/гайка), кг/шт - запасной вариант, если объект не твердотельный
+# (тогда вес по объёму посчитать нельзя). Ключ - ТОЧНОЕ имя слоя.
+FASTENER_WEIGHT_PER_PIECE = {
+    # u"Болт М8": 0.02,
+    # u"Шайба М8": 0.003,
+    # u"Гайка М8": 0.006,
+}
+
+# Латинские буквы, визуально неотличимые от кириллических - используются ТОЛЬКО
+# при проверке кода категории в начале имени слоя (см. matches_prefix ниже),
+# и только если сразу после кода идёт пробел/цифра/конец строки.
+CONFUSABLE_LATIN_TO_CYRILLIC = {
+    u"A": u"А", u"a": u"а",
+    u"B": u"В", u"b": u"в",
+    u"C": u"С", u"c": u"с",
+    u"E": u"Е", u"e": u"е",
+    u"H": u"Н", u"h": u"н",
+    u"K": u"К", u"k": u"к",
+    u"M": u"М", u"m": u"м",
+    u"O": u"О", u"o": u"о",
+    u"P": u"Р", u"p": u"р",
+    u"T": u"Т", u"t": u"т",
+    u"X": u"Х", u"x": u"х",
+    u"Y": u"У", u"y": u"у",
+}
+
+# Коды категорий в порядке проверки (более специфичные - раньше общих:
+# "Дт" раньше "Д", "АКП"/"Мп"/"Сл" раньше однобуквенных).
+PREFIX_TAGS = [
+    (u"Дт", "dt"),
+    (u"Шв", "channel"),
+    (u"Шайба", "washer"),
+    (u"АКП", "akp"),
+    (u"Мп", "mp"),
+    (u"Сл", "sl"),
+    (u"Профлист", "proflist"),
+    (u"Пф", "proflist"),
+    (u"Пр", "rod"),
+    (u"Триплекс", "triplex"),
+    (u"Т", "t"),
+    (u"У", "u"),
+    (u"П", "p"),
+    (u"Л", "l"),
+    (u"Болт", "bolt"),
+    (u"Гайка", "nut"),
+    (u"Б", "b"),
+    (u"Д", "d"),
+]
+
+# ==============================================================================
+
+
+def _normalize_confusables(s):
+    return u"".join(CONFUSABLE_LATIN_TO_CYRILLIC.get(ch, ch) for ch in s)
+
+
+def matches_prefix(leaf_display, cyrillic_prefix):
+    """True, если leaf_display относится к категории cyrillic_prefix:
+    - прямое совпадение (уже кириллица, любое продолжение слова - 'Лист', 'Труба 20х2' и т.п.)
+    - ИЛИ те же буквы латиницей (визуальные двойники), но ТОЛЬКО если сразу после
+      кода идёт пробел/цифра/конец строки (чтобы не срабатывать на 'Tangents' и т.п.)"""
+    if leaf_display.startswith(cyrillic_prefix):
+        return True
+    n = len(cyrillic_prefix)
+    head = leaf_display[:n]
+    if _normalize_confusables(head) == cyrillic_prefix:
+        rest = leaf_display[n:n + 1]
+        if rest == u"" or rest == u" " or rest.isdigit():
+            return True
+    return False
+
+
+def classify_layer(leaf_display):
+    """Возвращает тег категории ('t','u','p','l','b','d','dt','mp','akp','sl')
+    или None, если слой не относится ни к одной известной категории."""
+    for prefix, tag in PREFIX_TAGS:
+        if matches_prefix(leaf_display, prefix):
+            return tag
+    return None
+
+
+def has_stainless_marker(leaf_display):
+    """True, если сразу после кода/названия материала (до первой цифры) отдельным
+    словом стоит 'Н' (нержавейка) - например 'Труба Н 40х40х2' или 'Т Н 40х40х2'.
+    Актуально только для Т/У/П - проверяется в основном цикле."""
+    m = re.match(u"^([^\\d]*)", leaf_display)
+    prefix_text = m.group(1) if m else u""
+    tokens = prefix_text.split()
+    for tok in tokens:
+        if _normalize_confusables(tok) == u"Н":
+            return True
+    return False
+
+
+def is_excluded(leaf_display):
+    low = leaf_display.strip().lower()
+    for kw in EXCLUDED_KEYWORDS:
+        if kw in low:
+            return True
+    return False
+
+
+def parse_dims(leaf_name):
+    nums = re.findall(r"\d+[.,]?\d*", leaf_name)
+    return [float(n.replace(",", ".")) for n in nums]
+
+
+def object_length_m(obj_id, scale_len):
+    if rs.IsCurve(obj_id):
+        try:
+            length = rs.CurveLength(obj_id)
+            if length:
+                return length * scale_len
+        except Exception:
+            pass
+        return 0.0
+
+    if rs.ObjectType(obj_id) == Rhino.DocObjects.ObjectType.Extrusion:
+        try:
+            geom = rs.coercegeometry(obj_id)
+            if geom is not None:
+                p0 = geom.PathStart
+                p1 = geom.PathEnd
+                return p0.DistanceTo(p1) * scale_len
+        except Exception:
+            pass
+        return 0.0
+
+    if rs.IsPolysurface(obj_id) or rs.IsSurface(obj_id):
+        try:
+            brep = rs.coercebrep(obj_id)
+            if brep is not None:
+                # Сначала ищем самое длинное ПРЯМОЕ ребро - это надёжно задаёт направление оси.
+                # Круглые/дуговые рёбра (например торцевая окружность трубы) намеренно
+                # игнорируются на этом шаге: для короткой трубы длина окружности торца
+                # может оказаться БОЛЬШЕ длины самой трубы, и по кривому ребру ось
+                # определилась бы неверно.
+                longest_edge = None
+                max_len = 0.0
+                for edge in brep.Edges:
+                    try:
+                        if not edge.IsLinear():
+                            continue
+                    except Exception:
+                        continue
+                    e_len = edge.GetLength()
+                    if e_len > max_len:
+                        max_len = e_len
+                        longest_edge = edge
+
+                # Запасной вариант - если прямых рёбер вообще нет (редкость), берём среди всех
+                if longest_edge is None:
+                    for edge in brep.Edges:
+                        e_len = edge.GetLength()
+                        if e_len > max_len:
+                            max_len = e_len
+                            longest_edge = edge
+
+                if longest_edge is not None:
+                    p0 = longest_edge.PointAtStart
+                    p1 = longest_edge.PointAtEnd
+                    direction = p1 - p0
+                    if direction.Length > 1e-9:
+                        direction.Unitize()
+                        # Длина = проекция ВСЕХ вершин тела на эту ось (макс - мин).
+                        # Устойчиво к скруглениям/фаскам на торцах и к отверстиям.
+                        min_proj = None
+                        max_proj = None
+                        for v in brep.Vertices:
+                            vec = v.Location - p0
+                            proj = vec * direction
+                            if min_proj is None or proj < min_proj:
+                                min_proj = proj
+                            if max_proj is None or proj > max_proj:
+                                max_proj = proj
+                        if min_proj is not None and max_proj is not None:
+                            span = max_proj - min_proj
+                            if span > max_len:
+                                return span * scale_len
+                    return max_len * scale_len
+        except Exception:
+            pass
+        return 0.0
+
+    if rs.IsBlockInstance(obj_id):
+        try:
+            bbox = rs.BoundingBox(obj_id)
+            if bbox:
+                diag = bbox[0].DistanceTo(bbox[6])
+                return diag * scale_len
+        except Exception:
+            pass
+
+    return 0.0
+
+
+def get_largest_face(obj_id):
+    try:
+        brep = None
+        if rs.IsPolysurface(obj_id) or rs.IsSurface(obj_id):
+            brep = rs.coercebrep(obj_id)
+        elif rs.ObjectType(obj_id) == Rhino.DocObjects.ObjectType.Extrusion:
+            geom = rs.coercegeometry(obj_id)
+            if geom is not None:
+                brep = geom.ToBrep(True)
+        if brep is None:
+            return None, 0.0
+        best_face = None
+        best_area = -1.0
+        for face in brep.Faces:
+            amp = Rhino.Geometry.AreaMassProperties.Compute(face)
+            area = amp.Area if amp else 0.0
+            if area > best_area:
+                best_area = area
+                best_face = face
+        if best_face is None:
+            return None, 0.0
+        return best_face, best_area
+    except Exception:
+        return None, 0.0
+
+
+def object_volume_m3(obj_id, scale_len):
+    scale_volume = scale_len ** 3
+    try:
+        if rs.IsPolysurface(obj_id) or rs.IsSurface(obj_id):
+            vol_info = rs.SurfaceVolume(obj_id)
+            if vol_info:
+                return vol_info[0] * scale_volume
+    except Exception:
+        pass
+    return 0.0
+
+
+def laser_cut_length_m(obj_id, scale_len):
+    if rs.IsCurve(obj_id):
+        try:
+            length = rs.CurveLength(obj_id)
+            if length:
+                return length * scale_len
+        except Exception:
+            pass
+        return 0.0
+
+    best_face, _ = get_largest_face(obj_id)
+    if best_face is None:
+        return 0.0
+
+    try:
+        total = 0.0
+        for loop in best_face.Loops:
+            crv = loop.To3dCurve()
+            if crv is not None:
+                total += crv.GetLength()
+        return total * scale_len
+    except Exception:
+        return 0.0
+
+
+def sheet_area_and_laser_m(obj_id, scale_len):
+    """Площадь и длина лазерной резки для листовых материалов (Л/Мп/АКП) за
+    ОДИН проход. Раньше площадь и резка считались отдельными вызовами
+    object_area_m2()+laser_cut_length_m(), каждый из которых для
+    Surface/Polysurface заново вызывал get_largest_face() - то есть
+    AreaMassProperties.Compute() по всем граням тела считался дважды на
+    каждую деталь. Здесь largest face ищется один раз и площадь/резка
+    берутся из него. Результат идентичен старым функциям в каждой ветке
+    (кривая / Extrusion / Mesh / Surface-Polysurface)."""
+    scale_area = scale_len * scale_len
+
+    if rs.IsCurve(obj_id):
+        area_m2 = 0.0
+        try:
+            if rs.IsCurveClosed(obj_id) and rs.IsCurvePlanar(obj_id):
+                area_info = rs.CurveArea(obj_id)
+                if area_info:
+                    area_m2 = area_info[0] * scale_area
+        except Exception:
+            pass
+        laser_m = 0.0
+        try:
+            length = rs.CurveLength(obj_id)
+            if length:
+                laser_m = length * scale_len
+        except Exception:
+            pass
+        return area_m2, laser_m
+
+    if rs.IsMesh(obj_id):
+        area_m2 = 0.0
+        try:
+            area_info = rs.MeshArea(obj_id)
+            if area_info:
+                area_m2 = area_info[0] * scale_area
+        except Exception:
+            pass
+        return area_m2, 0.0
+
+    # Extrusion сюда тоже попадает (как и раньше в object_area_m2/laser_cut_length_m):
+    # площадь для него намеренно НЕ считается по largest face (сохраняем старое
+    # поведение), а резка - считается, largest face это умеет через get_largest_face.
+    is_extrusion = rs.ObjectType(obj_id) == Rhino.DocObjects.ObjectType.Extrusion
+
+    best_face, best_area = get_largest_face(obj_id)
+    laser_m = 0.0
+    if best_face is not None:
+        try:
+            total = 0.0
+            for loop in best_face.Loops:
+                crv = loop.To3dCurve()
+                if crv is not None:
+                    total += crv.GetLength()
+            laser_m = total * scale_len
+        except Exception:
+            pass
+
+    if is_extrusion or best_face is None:
+        area_m2 = 0.0
+    else:
+        area_m2 = best_area * scale_area
+
+    return area_m2, laser_m
+
+
+def object_area_m2(obj_id, scale_len):
+    scale_area = scale_len * scale_len
+
+    if rs.ObjectType(obj_id) == Rhino.DocObjects.ObjectType.Extrusion:
+        return 0.0
+
+    try:
+        if rs.IsCurve(obj_id) and rs.IsCurveClosed(obj_id) and rs.IsCurvePlanar(obj_id):
+            area_info = rs.CurveArea(obj_id)
+            if area_info:
+                return area_info[0] * scale_area
+        if rs.IsSurface(obj_id) or rs.IsPolysurface(obj_id):
+            _, best_area = get_largest_face(obj_id)
+            if best_area:
+                return best_area * scale_area
+        if rs.IsMesh(obj_id):
+            area_info = rs.MeshArea(obj_id)
+            if area_info:
+                return area_info[0] * scale_area
+    except Exception:
+        pass
+    return 0.0
+
+
+def pipe_outer_area_m2(leaf_display, length_m):
+    dims = parse_dims(leaf_display)
+    if len(dims) >= 3:
+        a, b = dims[0], dims[1]
+        perimeter_mm = 2.0 * (a + b)
+        return perimeter_mm * 1e-3 * length_m
+    if len(dims) == 2:
+        D = dims[0]
+        return math.pi * D * 1e-3 * length_m
+    return None
+
+
+def board_area_m2(leaf_display, length_m):
+    """Площадь доски = полная боковая поверхность (как для покраски):
+    периметр сечения (из имени слоя, мм) x длина доски."""
+    dims = parse_dims(leaf_display)
+    if len(dims) >= 2:
+        perimeter_mm = 2.0 * (dims[0] + dims[1])
+        return perimeter_mm * 1e-3 * length_m
+    if len(dims) == 1:
+        perimeter_mm = 4.0 * dims[0]
+        return perimeter_mm * 1e-3 * length_m
+    return None
+
+
+def proflist_area_m2(leaf_display, length_m):
+    """Площадь покрытия профлиста для закупки = рабочая (перекрываемая) ширина x длина листа.
+    Ширина берётся из PROFLIST_WORKING_WIDTH_MM (точное имя слоя), а если там нет -
+    ищется правдоподобное число (500-1500 мм) прямо в имени слоя."""
+    width_mm = PROFLIST_WORKING_WIDTH_MM.get(leaf_display)
+    if width_mm is None:
+        dims = parse_dims(leaf_display)
+        candidates = [d for d in dims if 500.0 <= d <= 1500.0]
+        if candidates:
+            width_mm = max(candidates)
+    if width_mm is None:
+        return None
+    return width_mm * 1e-3 * length_m
+
+
+def sheet_weight_kg(leaf_display, density, volume_m3, area_m2, material_label):
+    if volume_m3 and volume_m3 > 0:
+        w = volume_m3 * density
+        print(u"  [{0}] '{1}': вес по ОБЪЁМУ = {2} м3 x {3} кг/м3 = {4} кг".format(
+            material_label, leaf_display, round(volume_m3, 6), density, round(w, 3)))
+        return w
+    dims = parse_dims(leaf_display)
+    if len(dims) >= 1:
+        t_mm = dims[0]
+        w = area_m2 * (t_mm * 1e-3) * density
+        print(u"  [{0}] '{1}': вес по ПЛОЩАДИ (объём недоступен) = {2} м2 x {3} мм x {4} кг/м3 = {5} кг".format(
+            material_label, leaf_display, round(area_m2, 4), t_mm, density, round(w, 3)))
+        return w
+    print(u"Внимание: не удалось распознать толщину для '{0}'".format(leaf_display))
+    return 0.0
+
+
+def compute_weight_kg(tag, leaf_display, length_m, area_m2, volume_m3=0.0, is_stainless=False, obj_count=0):
+    density = STAINLESS_DENSITY if is_stainless else STEEL_DENSITY
+
+    if tag == "channel":
+        w_per_m = MANUAL_WEIGHTS.get(leaf_display)
+        if w_per_m is None:
+            print(u"Внимание: нет веса на метр для швеллера '{0}' в MANUAL_WEIGHTS - "
+                  u"впишите точное значение из сортамента (например с elsort.ru)".format(leaf_display))
+            return 0.0
+        return w_per_m * length_m
+
+    if tag == "dt":
+        w_per_m = MANUAL_WEIGHTS.get(leaf_display)
+        if w_per_m is None:
+            print(u"Внимание: нет веса на метр для '{0}' в MANUAL_WEIGHTS".format(leaf_display))
+            return 0.0
+        return w_per_m * length_m
+
+    if tag == "t":
+        w_per_m = MANUAL_WEIGHTS.get(leaf_display)
+        if w_per_m is not None:
+            print(u"[Т-диагностика] '{0}': вес по точной таблице MANUAL_WEIGHTS = {1} кг/м".format(leaf_display, w_per_m))
+            return w_per_m * length_m
+        dims = parse_dims(leaf_display)
+        print(u"[Т-диагностика] слой='{0}' dims={1} length_m={2} нержавейка={3}".format(leaf_display, dims, round(length_m, 4), is_stainless))
+        if len(dims) >= 3:
+            a, b, t = dims[0], dims[1], dims[2]
+            area_mm2 = 2.0 * t * (a + b - 2.0 * t)
+            if area_mm2 > 0:
+                w = area_mm2 * 1e-6 * length_m * density
+                print(u"[Т-диагностика] '{0}': прямоуг. труба area_mm2={1} вес={2} кг".format(leaf_display, round(area_mm2, 2), round(w, 3)))
+                return w
+        elif len(dims) == 2:
+            D, t = dims[0], dims[1]
+            area_mm2 = math.pi / 4.0 * (D ** 2 - (D - 2 * t) ** 2)
+            if area_mm2 > 0:
+                w = area_mm2 * 1e-6 * length_m * density
+                print(u"[Т-диагностика] '{0}': круглая труба area_mm2={1} вес={2} кг".format(leaf_display, round(area_mm2, 2), round(w, 3)))
+                return w
+        print(u"Внимание: не удалось распознать размеры трубы в '{0}' (dims={1})".format(leaf_display, dims))
+        return 0.0
+
+    if tag == "u":
+        w_per_m = MANUAL_WEIGHTS.get(leaf_display)
+        if w_per_m is not None:
+            print(u"[У-диагностика] '{0}': вес по точной таблице MANUAL_WEIGHTS = {1} кг/м".format(leaf_display, w_per_m))
+            return w_per_m * length_m
+        dims = parse_dims(leaf_display)
+        if len(dims) >= 3:
+            a, b, t = dims[0], dims[1], dims[2]
+            area_mm2 = t * (a + b - t)
+            if area_mm2 > 0:
+                return area_mm2 * 1e-6 * length_m * density
+        elif len(dims) == 2:
+            a, t = dims[0], dims[1]
+            area_mm2 = (2 * a - t) * t
+            if area_mm2 > 0:
+                return area_mm2 * 1e-6 * length_m * density
+        print(u"Внимание: не удалось распознать размеры уголка в '{0}'".format(leaf_display))
+        return 0.0
+
+    if tag == "proflist":
+        if volume_m3 and volume_m3 > 0:
+            w = volume_m3 * STEEL_DENSITY
+            print(u"  [Пф-профлист] '{0}': вес по ОБЪЁМУ (реальная гофра) = {1} м3 x {2} кг/м3 = {3} кг".format(
+                leaf_display, round(volume_m3, 6), STEEL_DENSITY, round(w, 3)))
+            return w
+        w_per_m2 = PROFLIST_WEIGHT_PER_M2.get(leaf_display)
+        if w_per_m2 is not None:
+            w = area_m2 * w_per_m2
+            print(u"  [Пф-профлист] '{0}': объём недоступен, вес по таблице = {1} м2 x {2} кг/м2 = {3} кг".format(
+                leaf_display, round(area_m2, 4), w_per_m2, round(w, 3)))
+            return w
+        dims = parse_dims(leaf_display)
+        if len(dims) >= 1:
+            t_mm = dims[0]
+            w = area_m2 * (t_mm * 1e-3) * STEEL_DENSITY * PROFLIST_DEVELOP_COEF
+            print(u"  [Пф-профлист] '{0}': объём и таблица недоступны, вес по формуле = {1} м2 x {2} мм x {3} кг/м3 x коэф.{4} = {5} кг".format(
+                leaf_display, round(area_m2, 4), t_mm, STEEL_DENSITY, PROFLIST_DEVELOP_COEF, round(w, 3)))
+            return w
+        print(u"Внимание: для профлиста '{0}' нет ни объёма тела, ни записи в PROFLIST_WEIGHT_PER_M2, ни толщины в имени слоя".format(leaf_display))
+        return 0.0
+
+    if tag == "rod":
+        dims = parse_dims(leaf_display)
+        if len(dims) >= 2:
+            a, b = dims[0], dims[1]
+            area_mm2 = a * b
+            if area_mm2 > 0:
+                return area_mm2 * 1e-6 * length_m * density
+        elif len(dims) == 1:
+            D = dims[0]
+            area_mm2 = math.pi / 4.0 * (D ** 2)
+            if area_mm2 > 0:
+                return area_mm2 * 1e-6 * length_m * density
+        w_per_m = MANUAL_WEIGHTS.get(leaf_display)
+        if w_per_m is None:
+            print(u"Внимание: не удалось распознать размеры прута в '{0}'".format(leaf_display))
+            return 0.0
+        return w_per_m * length_m
+
+    if tag == "p":
+        w_per_m = MANUAL_WEIGHTS.get(leaf_display)
+        if w_per_m is not None:
+            return w_per_m * length_m
+        dims = parse_dims(leaf_display)
+        if len(dims) >= 2:
+            b, t = dims[0], dims[1]
+            area_mm2 = b * t
+            return area_mm2 * 1e-6 * length_m * density
+        print(u"Внимание: не удалось распознать размеры полосы в '{0}'".format(leaf_display))
+        return 0.0
+
+    if tag == "triplex":
+        if volume_m3 and volume_m3 > 0:
+            w = volume_m3 * GLASS_DENSITY
+            print(u"  [Триплекс] '{0}': вес по ОБЪЁМУ = {1} м3 x {2} кг/м3 = {3} кг".format(
+                leaf_display, round(volume_m3, 6), GLASS_DENSITY, round(w, 3)))
+            return w
+        dims = parse_dims(leaf_display)
+        if dims:
+            total_t_mm = sum(dims)  # напр. "6+6" -> 6+6=12 мм суммарной толщины стекла
+            w = area_m2 * (total_t_mm * 1e-3) * GLASS_DENSITY
+            print(u"  [Триплекс] '{0}': объём недоступен, вес по площади = {1} м2 x {2} мм x {3} кг/м3 = {4} кг".format(
+                leaf_display, round(area_m2, 4), total_t_mm, GLASS_DENSITY, round(w, 3)))
+            return w
+        print(u"Внимание: не удалось распознать толщину триплекса в '{0}'".format(leaf_display))
+        return 0.0
+
+    if tag == "akp":
+        return sheet_weight_kg(leaf_display, ACP_DENSITY, volume_m3, area_m2, u"АКП-композит")
+
+    if tag == "mp":
+        return sheet_weight_kg(leaf_display, POLYCARBONATE_DENSITY, volume_m3, area_m2, u"Мп-поликарбонат")
+
+    if tag == "l":
+        return sheet_weight_kg(leaf_display, density, volume_m3, area_m2, u"Л-лист")
+
+    if tag == "b":
+        if volume_m3 and volume_m3 > 0:
+            w = volume_m3 * CONCRETE_DENSITY
+            print(u"  [Б-бетон] '{0}': вес = {1} м3 x {2} кг/м3 = {3} кг".format(
+                leaf_display, round(volume_m3, 6), CONCRETE_DENSITY, round(w, 3)))
+            return w
+        print(u"Внимание: не найден объём тела для бетона '{0}' - объект должен быть твёрдотельным".format(leaf_display))
+        return 0.0
+
+    if tag in ("bolt", "washer", "nut"):
+        label = {"bolt": u"Болт", "washer": u"Шайба", "nut": u"Гайка"}[tag]
+        if volume_m3 and volume_m3 > 0:
+            w = volume_m3 * STEEL_DENSITY
+            print(u"  [{0}-крепёж] '{1}': вес по ОБЪЁМУ = {2} м3 x {3} кг/м3 = {4} кг".format(
+                label, leaf_display, round(volume_m3, 6), STEEL_DENSITY, round(w, 3)))
+            return w
+        w_per_piece = FASTENER_WEIGHT_PER_PIECE.get(leaf_display)
+        if w_per_piece is not None and obj_count:
+            w = w_per_piece * obj_count
+            print(u"  [{0}-крепёж] '{1}': объём недоступен, вес по таблице = {2} кг/шт x {3} шт = {4} кг".format(
+                label, leaf_display, w_per_piece, obj_count, round(w, 3)))
+            return w
+        print(u"Внимание: для крепежа '{0}' нет ни объёма тела, ни записи в FASTENER_WEIGHT_PER_PIECE".format(leaf_display))
+        return 0.0
+
+    return 0.0
+
+
+WEIGHTED_TAGS = set(["t", "u", "p", "rod", "proflist", "dt", "channel", "l", "mp", "akp", "b", "triplex", "bolt", "washer", "nut"])
+SHEET_TAGS = set(["l", "mp", "akp"])
+
+TAG_TO_CATEGORY = {
+    "akp": u"akp",
+    "mp": u"mp",
+    "sl": u"sl",
+    "b": u"beton",
+    "d": u"board",
+    "triplex": u"triplex",
+    "bolt": u"fasteners",
+    "washer": u"fasteners",
+    "nut": u"fasteners",
+}
+
+# Порядок блоков в таблице: металл -> нержавейка -> доска -> АКП -> Мп -> триплекс -> Сл -> бетон -> крепёж ->
+# нераспознанные слои (всегда последним блоком - см. "unknown" ниже)
+CATEGORY_ORDER = [u"main", u"stainless", u"board", u"akp", u"mp", u"triplex", u"sl", u"beton", u"fasteners", u"unknown"]
+
+
+UNIT_TO_METERS = {
+    "microns": 0.000001,
+    "millimeters": 0.001,
+    "centimeters": 0.01,
+    "meters": 1.0,
+    "kilometers": 1000.0,
+    "microinches": 0.0000000254,
+    "mils": 0.0000254,
+    "inches": 0.0254,
+    "feet": 0.3048,
+    "miles": 1609.344,
+}
+
+
+def get_scale_to_meters():
+    unit_name = rs.UnitSystemName(True, False, False, False).strip().lower()
+    if unit_name in UNIT_TO_METERS:
+        return UNIT_TO_METERS[unit_name]
+    print(u"Внимание: не распознана единица измерения '{0}', принимаю 1 (метры)".format(unit_name))
+    return 1.0
+
+
+def main():
+    scale_len = get_scale_to_meters()
+    print(u"Единицы модели -> метры: коэффициент {0}".format(scale_len))
+
+    layer_names = rs.LayerNames()
+    if not layer_names:
+        print(u"В документе нет слоёв.")
+        return
+
+    rows_by_cat = {}
+    for cat in CATEGORY_ORDER:
+        rows_by_cat[cat] = []
+
+    print(u"Всего слоёв в документе: {0}".format(len(layer_names)))
+    for n in layer_names:
+        print(u"  найден слой: '{0}'".format(n))
+
+    for full_name in layer_names:
+        leaf_display = full_name.split("::")[-1].strip()
+
+        if is_excluded(leaf_display):
+            print(u"[пропущен - исключён] слой='{0}'".format(leaf_display))
+            continue
+
+        obj_ids = rs.ObjectsByLayer(full_name) or []
+        if not obj_ids:
+            print(u"[пропущен - нет объектов] слой='{0}' (полный путь: '{1}')".format(leaf_display, full_name))
+            continue
+
+        tag = classify_layer(leaf_display)
+        is_stainless = tag in ("t", "u", "p", "rod", "l") and has_stainless_marker(leaf_display)
+        is_sheet_tag = tag in SHEET_TAGS
+
+        total_length_m = 0.0
+        total_area_m2 = 0.0
+        total_volume_m3 = 0.0
+        laser_len_m = 0.0
+        per_obj_lengths = []
+        for obj_id in obj_ids:
+            l = object_length_m(obj_id, scale_len)
+            per_obj_lengths.append(l)
+            total_length_m += l
+            if is_sheet_tag:
+                # площадь + резка за один проход по геометрии (largest face ищется один раз)
+                area_m2, laser_m = sheet_area_and_laser_m(obj_id, scale_len)
+                total_area_m2 += area_m2
+                laser_len_m += laser_m
+            else:
+                total_area_m2 += object_area_m2(obj_id, scale_len)
+            total_volume_m3 += object_volume_m3(obj_id, scale_len)
+
+        if tag == "t" and per_obj_lengths:
+            print(u"[Т-длины] слой='{0}' объектов={1} длина_мин={2} длина_макс={3} длина_средняя={4} сумма={5}".format(
+                leaf_display, len(per_obj_lengths), round(min(per_obj_lengths), 4),
+                round(max(per_obj_lengths), 4), round(sum(per_obj_lengths) / len(per_obj_lengths), 4),
+                round(sum(per_obj_lengths), 4)))
+
+        if tag == "t":
+            outer_area = pipe_outer_area_m2(leaf_display, total_length_m)
+            if outer_area is not None:
+                total_area_m2 = outer_area
+            else:
+                print(u"Внимание: не удалось распознать размеры трубы '{0}' для наружной площади, "
+                      u"использована площадь по геометрии (может включать внутреннюю часть)".format(leaf_display))
+
+        if tag == "d":
+            geom_area = total_area_m2
+            b_area = board_area_m2(leaf_display, total_length_m)
+            print(u"[Доска-диагностика] слой='{0}' dims_from_name={1} length_m={2} "
+                  u"area_по_геометрии={3} area_по_формуле(периметр x длина)={4}".format(
+                      leaf_display, parse_dims(leaf_display), round(total_length_m, 4),
+                      round(geom_area, 4), round(b_area, 4) if b_area is not None else None))
+            if b_area is not None:
+                total_area_m2 = b_area
+            else:
+                print(u"Внимание: не удалось распознать размеры доски '{0}' для площади, "
+                      u"использована площадь по геометрии (может быть неверной)".format(leaf_display))
+
+        if tag == "proflist":
+            geom_area = total_area_m2
+            pf_area = proflist_area_m2(leaf_display, total_length_m)
+            print(u"[Пф-площадь] слой='{0}' length_m={1} area_по_геометрии(1 грань)={2} "
+                  u"area_по_ширине(рабочая ширина x длина)={3}".format(
+                      leaf_display, round(total_length_m, 4), round(geom_area, 4),
+                      round(pf_area, 4) if pf_area is not None else None))
+            if pf_area is not None:
+                total_area_m2 = pf_area
+            else:
+                print(u"Внимание: не удалось определить рабочую ширину профлиста '{0}' - "
+                      u"добавьте её в PROFLIST_WORKING_WIDTH_MM. Использована площадь по геометрии "
+                      u"(вероятно, площадь одной волны - НЕ подходит для закупки)".format(leaf_display))
+
+        weight_kg = compute_weight_kg(tag, leaf_display, total_length_m, total_area_m2, total_volume_m3, is_stainless, len(obj_ids)) if tag in WEIGHTED_TAGS else 0.0
+
+        if tag is None:
+            # Слой не подошёл ни под один код категории (Т/У/П/Л/Б/Д/Дт/Мп/АКП/Сл/...) -
+            # раньше он молча уезжал в блок "металл" вместе с настоящими профилями и терялся
+            # среди них. Теперь такие слои собираются отдельным блоком в самом низу таблицы,
+            # чтобы их было видно и легко проверить/переименовать.
+            cat = u"unknown"
+            print(u"Внимание: слой '{0}' не распознан ни в одну категорию - вынесен в блок "
+                  u"'Нераспознано' внизу таблицы (вес не считается)".format(leaf_display))
+        else:
+            cat = TAG_TO_CATEGORY.get(tag, u"main")
+            if is_stainless:
+                cat = u"stainless"
+        print(u"[категория] слой='{0}' -> тег='{1}' категория='{2}' объектов={3}".format(leaf_display, tag, cat, len(obj_ids)))
+
+        qty = len(obj_ids) if cat == u"fasteners" else 0
+        row = (leaf_display, weight_kg, total_area_m2, total_length_m, laser_len_m, total_volume_m3, qty, tag)
+        rows_by_cat[cat].append(row)
+
+    total_rows = sum(len(rows_by_cat[c]) for c in CATEGORY_ORDER)
+    if total_rows == 0:
+        print(u"Нет данных для экспорта (все слои пустые или исключены).")
+        return
+
+    save_path = rs.SaveFileName("Сохранить спецификацию как", "Excel Files (*.xlsx)|*.xlsx||", None, "Спецификация.xlsx")
+
+    excel_type = System.Type.GetTypeFromProgID("Excel.Application")
+    if excel_type is None:
+        print(u"ОШИБКА: Microsoft Excel не найден на этом компьютере. "
+              u"Экспорт использует COM-автоматизацию Excel.Application - "
+              u"нужен установленный Microsoft Excel (Windows).")
+        return
+    excel = System.Activator.CreateInstance(excel_type)
+    excel.Visible = True
+    excel.DisplayAlerts = False
+
+    wb = excel.Workbooks.Add()
+    sheet = wb.Worksheets(1)
+    sheet.Name = "Спецификация"
+
+    def excel_color(r, g, b):
+        return r + (g * 256) + (b * 65536)
+
+    def lighten_rgb(rgb, factor=0.45):
+        """Осветляет цвет к белому - используется для чередующихся строк
+        внутри блока, чтобы полоса была того же оттенка, что и заливка
+        категории, но заметно светлее."""
+        r, g, b = rgb
+        return (
+            int(round(r + (255 - r) * factor)),
+            int(round(g + (255 - g) * factor)),
+            int(round(b + (255 - b) * factor)),
+        )
+
+    HEADER_FILL = excel_color(255, 224, 178)
+
+    # Цвета категорий храним как RGB-кортежи (а не сразу excel_color),
+    # чтобы из них же вывести более светлый вариант для чередующихся строк.
+    CATEGORY_RGB = {
+        u"stainless": (230, 217, 245),  # бледно-сиреневый
+        u"board": (198, 239, 206),      # бледно-зелёный
+        u"akp": (255, 199, 206),        # бледно-красный
+        u"mp": (204, 229, 255),         # бледно-голубой
+        u"triplex": (204, 255, 255),    # бледно-бирюзовый
+        u"sl": (255, 242, 156),         # бледно-жёлтый
+        u"beton": (217, 217, 217),      # бледно-серый
+        u"fasteners": (222, 202, 176),  # бледно-бежевый
+        u"unknown": (255, 153, 153),    # насыщенно-красный - "внимание", не путать с бледно-красным АКП
+    }
+    MAIN_STRIPE_RGB = (240, 240, 240)  # для блока "металл" (без своей заливки) - светло-серая полоса
+    TOTAL_ROW_RGB = (217, 217, 217)         # заливка строки "ИТОГО"
+    TOTAL_PLUS10_ROW_RGB = (235, 235, 235)  # заливка строки "ИТОГО +10%" (чуть светлее)
+
+    CATEGORY_FILLS = dict((cat, excel_color(*rgb)) for cat, rgb in CATEGORY_RGB.items())
+    CATEGORY_STRIPE_FILLS = dict((cat, excel_color(*lighten_rgb(rgb))) for cat, rgb in CATEGORY_RGB.items())
+    MAIN_STRIPE_FILL = excel_color(*MAIN_STRIPE_RGB)
+    TOTAL_ROW_FILL = excel_color(*TOTAL_ROW_RGB)
+    TOTAL_PLUS10_ROW_FILL = excel_color(*TOTAL_PLUS10_ROW_RGB)
+
+    headers = [u"№", u"Наименование", u"Вес, кг", u"Площадь, м2", u"Длина, м.п.", u"Лазерная резка, м.п.", u"Объём, м3", u"Кол-во"]
+    for col, text in enumerate(headers, start=1):
+        sheet.Cells(1, col).Value2 = text
+    sheet.Range("A1:H1").Font.Bold = True
+    sheet.Range("A1:H1").Interior.Color = HEADER_FILL
+
+    def col_letter(col):
+        return chr(ord("A") + col - 1)
+
+    def write_block_rows(start_row, first_item_no, block_rows, fill, stripe_fill):
+        """Пишет все строки блока ОДНИМ обращением к Excel через
+        Range.Value2 = 2D-массив, вместо N обращений по ячейкам
+        (было: 2 Value2 + до 5 NumberFormat на каждую строку) - на
+        спецификациях в сотни позиций это заметно быстрее, чем
+        поячеечная запись. Итоговые значения в ячейках те же самые.
+        Чередующиеся строки (stripe_fill) красятся отдельно - это
+        по одному свойству на строку, а не по 8 значений, так что
+        основной выигрыш в скорости (пакетная запись значений) не теряется."""
+        row_count = len(block_rows)
+        arr = System.Array.CreateInstance(System.Object, row_count, 8)
+        item_no = first_item_no
+        for i, (name, weight_kg, area_m2, length_m, laser_m, volume_m3, qty, _tag) in enumerate(block_rows):
+            arr[i, 0] = u"{0}.".format(item_no)
+            arr[i, 1] = name
+            arr[i, 2] = round(weight_kg, 2) if weight_kg else 0.0
+            arr[i, 3] = round(area_m2, 2) if area_m2 else 0.0
+            arr[i, 4] = round(length_m, 2) if length_m else 0.0
+            arr[i, 5] = round(laser_m, 2) if laser_m else 0.0
+            arr[i, 6] = round(volume_m3, 4) if volume_m3 else 0.0
+            arr[i, 7] = qty if qty else None  # None -> пустая ячейка, как и раньше
+            item_no += 1
+
+        end_row = start_row + row_count - 1
+        sheet.Range("A{0}:H{1}".format(start_row, end_row)).Value2 = arr
+        sheet.Range("C{0}:G{1}".format(start_row, end_row)).NumberFormat = "0.00"
+        if fill is not None:
+            sheet.Range("A{0}:H{1}".format(start_row, end_row)).Interior.Color = fill
+        if stripe_fill is not None:
+            for i in range(1, row_count, 2):
+                r = start_row + i
+                sheet.Range("A{0}:H{0}".format(r)).Interior.Color = stripe_fill
+        return end_row, item_no
+
+    TAG_SORT_ORDER = {
+        "t": 0, "u": 1, "p": 2, "rod": 3, "channel": 4, "dt": 5,
+        "proflist": 6, "l": 7, "b": 8, "bolt": 9, "washer": 10, "nut": 11,
+    }
+
+    row_idx = 2
+    item_no = 1
+    first_block_written = False
+    for cat in CATEGORY_ORDER:
+        block_rows = rows_by_cat[cat]
+        if not block_rows:
+            continue
+        block_rows = sorted(block_rows, key=lambda r: (TAG_SORT_ORDER.get(r[7], 999), r[0]))
+        if first_block_written:
+            row_idx += 1  # отступ в 1 пустую строку между блоками
+        first_block_written = True
+        fill = CATEGORY_FILLS.get(cat)
+        stripe_fill = CATEGORY_STRIPE_FILLS.get(cat, MAIN_STRIPE_FILL)
+
+        block_start_row = row_idx
+        block_end_row, item_no = write_block_rows(block_start_row, item_no, block_rows, fill, stripe_fill)
+        row_idx = block_end_row + 1
+
+        sheet.Cells(row_idx, 2).Value2 = u"ИТОГО"
+        sheet.Cells(row_idx, 2).Font.Bold = True
+        itogo_row = row_idx
+        for col in (3, 4, 5, 6, 7, 8):
+            cell = sheet.Cells(row_idx, col)
+            cell.Formula = "=SUM({0}{1}:{0}{2})".format(col_letter(col), block_start_row, block_end_row)
+            try:
+                cell.NumberFormat = "0.00"
+            except Exception:
+                pass
+        sheet.Range("A{0}:H{0}".format(row_idx)).Interior.Color = TOTAL_ROW_FILL
+        row_idx += 1
+
+        sheet.Cells(row_idx, 2).Value2 = u"ИТОГО +10%"
+        sheet.Cells(row_idx, 2).Font.Bold = True
+        sheet.Cells(row_idx, 2).Font.Italic = True
+        for col in (3, 4, 5, 6, 7, 8):
+            cell = sheet.Cells(row_idx, col)
+            cell.Formula = "={0}{1}*1.1".format(col_letter(col), itogo_row)
+            try:
+                cell.NumberFormat = "0.00"
+            except Exception:
+                pass
+        sheet.Range("A{0}:H{0}".format(row_idx)).Interior.Color = TOTAL_PLUS10_ROW_FILL
+
+        block_range = sheet.Range("A{0}:H{1}".format(block_start_row, row_idx))
+        block_range.Borders.LineStyle = 1
+        block_range.Borders.Weight = 2
+
+        row_idx += 1
+
+    sheet.Range("A1:H1").Borders.LineStyle = 1
+    sheet.Range("A1:H1").Borders.Weight = 2
+
+    last_data_row = row_idx - 1
+    if last_data_row >= 2:
+        # Автофильтр на весь диапазон (все блоки + пустые строки-разделители
+        # между ними), а не только на первый непрерывный блок - иначе Excel
+        # сам обрежет фильтр по первой пустой строке.
+        sheet.Range("A1:H{0}".format(last_data_row)).AutoFilter()
+
+    try:
+        window = excel.ActiveWindow
+        window.SplitColumn = 0
+        window.SplitRow = 1
+        window.FreezePanes = True
+    except Exception:
+        pass
+
+    sheet.Columns.AutoFit()
+
+    if save_path:
+        wb.SaveAs(save_path)
+        print(u"Готово. Файл сохранён: {0}".format(save_path))
+    else:
+        print(u"Готово. Файл создан в Excel (сохраните вручную - путь не был указан).")
+
+
+if __name__ == "__main__":
+    main()
