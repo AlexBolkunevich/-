@@ -955,7 +955,15 @@ def main():
 
         end_row = start_row + row_count - 1
         sheet.Range("A{0}:H{1}".format(start_row, end_row)).Value2 = arr
-        sheet.Range("C{0}:G{1}".format(start_row, end_row)).NumberFormat = "0.00"
+        try:
+            sheet.Range("C{0}:G{1}".format(start_row, end_row)).NumberFormat = "0.00"
+        except Exception:
+            # На некоторых конфигурациях Excel/локали пакетная установка
+            # NumberFormat на весь диапазон падает ("Нельзя установить свойство
+            # NumberFormat класса Range") - как и остальные NumberFormat в этом
+            # файле, оборачиваем в try/except: числа в ячейках уже записаны
+            # (Value2 выше), это только вопрос отображения (2 знака после запятой).
+            pass
         if fill is not None:
             sheet.Range("A{0}:H{1}".format(start_row, end_row)).Interior.Color = fill
         if stripe_fill is not None:
