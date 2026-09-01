@@ -17,6 +17,15 @@
   является основным/финальным файлом выгрузки спецификации. Держите оба файла
   в одной папке. Если поменяете правила распознавания слоёв - меняйте их только
   в export_to_excel.py, здесь ничего трогать не нужно.
+
+  СВЯЗЬ С export_to_excel.py В ОБРАТНУЮ СТОРОНУ: после раскладки на листы этот
+  файл записывает результат (сколько ЦЕЛЬНЫХ листов-заготовок ушло и какого они
+  размера) в Document User Text документа - под ключом из nesting_usertext_key()
+  (импортируется отсюда же). export_to_excel.py читает эти данные при выгрузке
+  спецификации для столбцов "Кол-во листов"/"Листы, м2"/"Листы, кг". Порядок
+  запуска: сначала unroll_nest.py (раскрой), потом export_to_excel.py (сводка) -
+  если для слоя раскрой ещё не выполнялся, соответствующие 3 столбца просто
+  останутся пустыми, это не ошибка.
 """
 
 import re
@@ -38,6 +47,7 @@ from export_to_excel import (
     matches_prefix,
     classify_layer,
     is_excluded,
+    nesting_usertext_key,
 )
 
 # ----------------------------------------------------------------------
@@ -449,6 +459,19 @@ def process_material_layer(full_name, leaf_display, tag, y_offset):
 
     print(u"Развёртка завершена. Начинается плотная раскладка на листы (MaxRects)...")
     sheets = nest_parts(flat_parts, sheet_w, sheet_h, GAP, ALLOW_ROTATION)
+
+    # Сохраняем результат раскроя (сколько ЦЕЛЬНЫХ листов-заготовок и какого
+    # размера потребовалось) в Document User Text - export_to_excel.py читает
+    # это оттуда для столбцов "Кол-во листов"/"Листы, м2"/"Листы, кг". Ключ и
+    # формат значения заданы в export_to_excel.py (nesting_usertext_key) -
+    # ничего не дублируем здесь. Document User Text хранится в самом файле
+    # .3dm, так что порядок запуска скриптов (сейчас или после переоткрытия
+    # файла) не важен - лишь бы unroll_nest.py отработал раньше.
+    if sheets:
+        rs.SetDocumentUserText(
+            nesting_usertext_key(leaf_display),
+            u"{0}|{1}|{2}".format(len(sheets), sheet_w, sheet_h))
+
     result_layer = ensure_layer(leaf_display, RESULT_LAYER_ROOT)
     rs.CurrentLayer(result_layer)
 

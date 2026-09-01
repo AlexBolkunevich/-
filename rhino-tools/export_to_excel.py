@@ -13,6 +13,14 @@ Rhino 8 macro: экспорт спецификации по слоям в Excel.
                                      детали с наибольшей площадью
   Столбец   - Объём, м3           : фактический объём тела (в первую очередь для Б - бетон,
                                      но считается для любого твёрдотельного объекта)
+  Столбец   - Кол-во листов       : только для Л/Мп/АКП - сколько ЦЕЛЬНЫХ ЗАГОТОВОК потребуется
+                                     купить/раскроить (не деталей!). Берётся из раскроя, который
+                                     выполняет unroll_nest.py (см. тот файл) - если его не запускали
+                                     для этого слоя, столбец пустой, это не ошибка.
+  Столбец   - Листы, м2           : суммарная площадь этих заготовок (кол-во x ширина x высота
+                                     листа) - площадь ЗАКУПКИ, отличается от столбца "Площадь"
+                                     (площадь самих деталей без учёта отходов раскроя).
+  Столбец   - Листы, кг           : вес этих заготовок (площадь листов x толщина x плотность).
 
   Таблица разбита на блоки, КАЖДЫЙ со своим итогом ("ИТОГО") сразу под блоком,
   и отделён от следующего 1 пустой строкой. Порядок блоков:
@@ -555,6 +563,58 @@ def proflist_area_m2(leaf_display, length_m):
     return width_mm * 1e-3 * length_m
 
 
+NESTING_INFO_PREFIX = u"РаскройЛистов::"
+
+
+def nesting_usertext_key(leaf_display):
+    """Ключ Document User Text, под которым unroll_nest.py сохраняет результат
+    раскроя (кол-во листов-заготовок и их размер) для данного слоя, а этот файл
+    его потом читает. Document User Text хранится в самом файле .3dm - значит
+    переживает закрытие/переоткрытие файла и не требует, чтобы оба скрипта
+    выполнялись в одной сессии. ЕДИНСТВЕННЫЙ источник этого ключа - если меняешь
+    формат, меняй только здесь, unroll_nest.py импортирует эту функцию напрямую."""
+    return u"{0}{1}".format(NESTING_INFO_PREFIX, leaf_display)
+
+
+def sheet_nesting_totals(tag, leaf_display, is_stainless):
+    """Кол-во/площадь/вес РЕАЛЬНЫХ листов-заготовок (не деталей на них), взятые
+    из раскроя, который выполнил unroll_nest.py и записал в Document User Text
+    для этого же слоя (см. nesting_usertext_key). Если раскрой для слоя ещё не
+    запускали - все три значения нулевые, это не ошибка, просто нет данных."""
+    raw = rs.GetDocumentUserText(nesting_usertext_key(leaf_display))
+    if not raw:
+        return 0, 0.0, 0.0
+
+    try:
+        parts = raw.split(u"|")
+        sheet_count = int(float(parts[0]))
+        sheet_w_mm = float(parts[1])
+        sheet_h_mm = float(parts[2])
+    except (ValueError, IndexError):
+        print(u"Внимание: не удалось разобрать данные раскроя для слоя '{0}' (значение '{1}')".format(leaf_display, raw))
+        return 0, 0.0, 0.0
+
+    sheets_area_m2 = sheet_count * sheet_w_mm * sheet_h_mm * 1e-6
+
+    dims = parse_dims(leaf_display)
+    if not dims:
+        print(u"Внимание: не удалось распознать толщину листа '{0}' для веса заготовок из раскроя".format(leaf_display))
+        return sheet_count, sheets_area_m2, 0.0
+    t_mm = dims[0]
+
+    if tag == "l":
+        density = STAINLESS_DENSITY if is_stainless else STEEL_DENSITY
+    elif tag == "mp":
+        density = POLYCARBONATE_DENSITY
+    elif tag == "akp":
+        density = ACP_DENSITY
+    else:
+        density = STEEL_DENSITY
+
+    sheets_weight_kg = sheets_area_m2 * (t_mm * 1e-3) * density
+    return sheet_count, sheets_area_m2, sheets_weight_kg
+
+
 def sheet_weight_kg(leaf_display, density, volume_m3, area_m2, material_label):
     if volume_m3 and volume_m3 > 0:
         w = volume_m3 * density
@@ -889,7 +949,14 @@ def main():
         print(u"[категория] слой='{0}' -> тег='{1}' категория='{2}' объектов={3}".format(leaf_display, tag, cat, len(obj_ids)))
 
         qty = len(obj_ids) if cat == u"fasteners" else 0
-        row = (leaf_display, weight_kg, total_area_m2, total_length_m, laser_len_m, total_volume_m3, qty, tag)
+
+        if is_sheet_tag:
+            sheet_count, sheets_area_m2, sheets_weight_kg = sheet_nesting_totals(tag, leaf_display, is_stainless)
+        else:
+            sheet_count, sheets_area_m2, sheets_weight_kg = 0, 0.0, 0.0
+
+        row = (leaf_display, weight_kg, total_area_m2, total_length_m, laser_len_m, total_volume_m3, qty,
+               sheet_count, sheets_area_m2, sheets_weight_kg, tag)
         rows_by_cat[cat].append(row)
 
     total_rows = sum(len(rows_by_cat[c]) for c in CATEGORY_ORDER)
@@ -952,11 +1019,12 @@ def main():
     TOTAL_ROW_FILL = excel_color(*TOTAL_ROW_RGB)
     TOTAL_PLUS10_ROW_FILL = excel_color(*TOTAL_PLUS10_ROW_RGB)
 
-    headers = [u"№", u"Наименование", u"Вес, кг", u"Площадь, м2", u"Длина, м.п.", u"Лазерная резка, м.п.", u"Объём, м3", u"Кол-во"]
+    headers = [u"№", u"Наименование", u"Вес, кг", u"Площадь, м2", u"Длина, м.п.", u"Лазерная резка, м.п.", u"Объём, м3", u"Кол-во",
+               u"Кол-во листов", u"Листы, м2", u"Листы, кг"]
     for col, text in enumerate(headers, start=1):
         sheet.Cells(1, col).Value2 = text
-    sheet.Range("A1:H1").Font.Bold = True
-    sheet.Range("A1:H1").Interior.Color = HEADER_FILL
+    sheet.Range("A1:K1").Font.Bold = True
+    sheet.Range("A1:K1").Interior.Color = HEADER_FILL
 
     def col_letter(col):
         return chr(ord("A") + col - 1)
@@ -971,9 +1039,10 @@ def main():
         по одному свойству на строку, а не по 8 значений, так что
         основной выигрыш в скорости (пакетная запись значений) не теряется."""
         row_count = len(block_rows)
-        arr = System.Array.CreateInstance(System.Object, row_count, 8)
+        arr = System.Array.CreateInstance(System.Object, row_count, 11)
         item_no = first_item_no
-        for i, (name, weight_kg, area_m2, length_m, laser_m, volume_m3, qty, _tag) in enumerate(block_rows):
+        for i, (name, weight_kg, area_m2, length_m, laser_m, volume_m3, qty,
+                sheet_count, sheets_area_m2, sheets_weight_kg, _tag) in enumerate(block_rows):
             arr[i, 0] = u"{0}.".format(item_no)
             arr[i, 1] = name
             arr[i, 2] = round(weight_kg, 2) if weight_kg else 0.0
@@ -982,12 +1051,16 @@ def main():
             arr[i, 5] = round(laser_m, 2) if laser_m else 0.0
             arr[i, 6] = round(volume_m3, 4) if volume_m3 else 0.0
             arr[i, 7] = qty if qty else None  # None -> пустая ячейка, как и раньше
+            arr[i, 8] = sheet_count if sheet_count else None  # None -> пустая, если раскрой не запускали
+            arr[i, 9] = round(sheets_area_m2, 2) if sheets_area_m2 else 0.0
+            arr[i, 10] = round(sheets_weight_kg, 2) if sheets_weight_kg else 0.0
             item_no += 1
 
         end_row = start_row + row_count - 1
-        sheet.Range("A{0}:H{1}".format(start_row, end_row)).Value2 = arr
+        sheet.Range("A{0}:K{1}".format(start_row, end_row)).Value2 = arr
         try:
             sheet.Range("C{0}:G{1}".format(start_row, end_row)).NumberFormat = "0.00"
+            sheet.Range("J{0}:K{1}".format(start_row, end_row)).NumberFormat = "0.00"
         except Exception:
             # На некоторых конфигурациях Excel/локали пакетная установка
             # NumberFormat на весь диапазон падает ("Нельзя установить свойство
@@ -996,11 +1069,11 @@ def main():
             # (Value2 выше), это только вопрос отображения (2 знака после запятой).
             pass
         if fill is not None:
-            sheet.Range("A{0}:H{1}".format(start_row, end_row)).Interior.Color = fill
+            sheet.Range("A{0}:K{1}".format(start_row, end_row)).Interior.Color = fill
         if stripe_fill is not None:
             for i in range(1, row_count, 2):
                 r = start_row + i
-                sheet.Range("A{0}:H{0}".format(r)).Interior.Color = stripe_fill
+                sheet.Range("A{0}:K{0}".format(r)).Interior.Color = stripe_fill
         return end_row, item_no
 
     TAG_SORT_ORDER = {
@@ -1015,7 +1088,7 @@ def main():
         block_rows = rows_by_cat[cat]
         if not block_rows:
             continue
-        block_rows = sorted(block_rows, key=lambda r: (TAG_SORT_ORDER.get(r[7], 999), r[0]))
+        block_rows = sorted(block_rows, key=lambda r: (TAG_SORT_ORDER.get(r[10], 999), r[0]))
         if first_block_written:
             row_idx += 1  # отступ в 1 пустую строку между блоками
         first_block_written = True
@@ -1029,43 +1102,43 @@ def main():
         sheet.Cells(row_idx, 2).Value2 = u"ИТОГО"
         sheet.Cells(row_idx, 2).Font.Bold = True
         itogo_row = row_idx
-        for col in (3, 4, 5, 6, 7, 8):
+        for col in (3, 4, 5, 6, 7, 8, 9, 10, 11):
             cell = sheet.Cells(row_idx, col)
             cell.Formula = "=SUM({0}{1}:{0}{2})".format(col_letter(col), block_start_row, block_end_row)
             try:
                 cell.NumberFormat = "0.00"
             except Exception:
                 pass
-        sheet.Range("A{0}:H{0}".format(row_idx)).Interior.Color = TOTAL_ROW_FILL
+        sheet.Range("A{0}:K{0}".format(row_idx)).Interior.Color = TOTAL_ROW_FILL
         row_idx += 1
 
         sheet.Cells(row_idx, 2).Value2 = u"ИТОГО +10%"
         sheet.Cells(row_idx, 2).Font.Bold = True
         sheet.Cells(row_idx, 2).Font.Italic = True
-        for col in (3, 4, 5, 6, 7, 8):
+        for col in (3, 4, 5, 6, 7, 8, 9, 10, 11):
             cell = sheet.Cells(row_idx, col)
             cell.Formula = "={0}{1}*1.1".format(col_letter(col), itogo_row)
             try:
                 cell.NumberFormat = "0.00"
             except Exception:
                 pass
-        sheet.Range("A{0}:H{0}".format(row_idx)).Interior.Color = TOTAL_PLUS10_ROW_FILL
+        sheet.Range("A{0}:K{0}".format(row_idx)).Interior.Color = TOTAL_PLUS10_ROW_FILL
 
-        block_range = sheet.Range("A{0}:H{1}".format(block_start_row, row_idx))
+        block_range = sheet.Range("A{0}:K{1}".format(block_start_row, row_idx))
         block_range.Borders.LineStyle = 1
         block_range.Borders.Weight = 2
 
         row_idx += 1
 
-    sheet.Range("A1:H1").Borders.LineStyle = 1
-    sheet.Range("A1:H1").Borders.Weight = 2
+    sheet.Range("A1:K1").Borders.LineStyle = 1
+    sheet.Range("A1:K1").Borders.Weight = 2
 
     last_data_row = row_idx - 1
     if last_data_row >= 2:
         # Автофильтр на весь диапазон (все блоки + пустые строки-разделители
         # между ними), а не только на первый непрерывный блок - иначе Excel
         # сам обрежет фильтр по первой пустой строке.
-        sheet.Range("A1:H{0}".format(last_data_row)).AutoFilter()
+        sheet.Range("A1:K{0}".format(last_data_row)).AutoFilter()
 
     try:
         window = excel.ActiveWindow
