@@ -40,6 +40,17 @@ _this_dir = os.path.dirname(os.path.abspath(__file__))
 if _this_dir not in sys.path:
     sys.path.insert(0, _this_dir)
 
+# Rhino держит импортированные модули в sys.modules всю сессию: если
+# export_to_excel.py уже импортировался раньше (например, предыдущим запуском
+# этого же unroll_nest.py) и вы затем ЗАМЕНИЛИ файл на диске новой версией,
+# Python по умолчанию отдаст старую версию ИЗ ПАМЯТИ, а не перечитает файл -
+# заново запускать через EditPythonScript в той же сессии Rhino будет падать
+# на импорте новых имён (ImportError: cannot import name '...'), даже если
+# файл на диске правильный. Выбрасываем модуль из кэша перед импортом, чтобы
+# всегда подхватывалась актуальная версия без перезапуска Rhino.
+if "export_to_excel" in sys.modules:
+    del sys.modules["export_to_excel"]
+
 from export_to_excel import (
     EXCLUDED_KEYWORDS,
     PREFIX_TAGS,
