@@ -3,7 +3,9 @@
 Rhino 8 macro: экспорт спецификации по слоям в Excel.
 
 ЧТО ДЕЛАЕТ:
-  Столбец № - Наименование        : имя слоя (все слои, кроме Point/Default/Свет)
+  Столбец № - Наименование        : имя слоя (все слои, кроме Point/Default/Свет). Для Л/Мп/АКП,
+                                     если для слоя уже выполнялся раскрой в unroll_nest.py, к имени
+                                     добавляется размер листа-заготовки: "Л 2" -> "Л 2 - 1250х2500".
   Столбец   - Вес, кг             : слои Т, У, П, Дт (металл), Л (лист-металл),
                                      Мп (монолитный поликарбонат), АКП (алюмокомпозит), Б (бетон)
   Столбец   - Площадь, м2         : площадь объектов слоя (замкнутые плоские кривые/поверхности)
@@ -589,13 +591,15 @@ def nesting_usertext_key(leaf_display):
 
 
 def sheet_nesting_totals(tag, leaf_display, is_stainless):
-    """Кол-во/площадь/вес РЕАЛЬНЫХ листов-заготовок (не деталей на них), взятые
-    из раскроя, который выполнил unroll_nest.py и записал в Document User Text
-    для этого же слоя (см. nesting_usertext_key). Если раскрой для слоя ещё не
-    запускали - все три значения нулевые, это не ошибка, просто нет данных."""
+    """Кол-во/площадь/вес РЕАЛЬНЫХ листов-заготовок (не деталей на них) и их
+    размер (ширина/высота, мм), взятые из раскроя, который выполнил
+    unroll_nest.py и записал в Document User Text для этого же слоя (см.
+    nesting_usertext_key). Возвращает (sheet_count, sheets_area_m2,
+    sheets_weight_kg, sheet_w_mm, sheet_h_mm). Если раскрой для слоя ещё не
+    запускали - все значения нулевые, это не ошибка, просто нет данных."""
     raw = rs.GetDocumentUserText(nesting_usertext_key(leaf_display))
     if not raw:
-        return 0, 0.0, 0.0
+        return 0, 0.0, 0.0, 0.0, 0.0
 
     try:
         parts = raw.split(u"|")
@@ -604,14 +608,14 @@ def sheet_nesting_totals(tag, leaf_display, is_stainless):
         sheet_h_mm = float(parts[2])
     except (ValueError, IndexError):
         print(u"Внимание: не удалось разобрать данные раскроя для слоя '{0}' (значение '{1}')".format(leaf_display, raw))
-        return 0, 0.0, 0.0
+        return 0, 0.0, 0.0, 0.0, 0.0
 
     sheets_area_m2 = sheet_count * sheet_w_mm * sheet_h_mm * 1e-6
 
     dims = parse_dims(leaf_display)
     if not dims:
         print(u"Внимание: не удалось распознать толщину листа '{0}' для веса заготовок из раскроя".format(leaf_display))
-        return sheet_count, sheets_area_m2, 0.0
+        return sheet_count, sheets_area_m2, 0.0, sheet_w_mm, sheet_h_mm
     t_mm = dims[0]
 
     if tag == "l":
@@ -624,7 +628,7 @@ def sheet_nesting_totals(tag, leaf_display, is_stainless):
         density = STEEL_DENSITY
 
     sheets_weight_kg = sheets_area_m2 * (t_mm * 1e-3) * density
-    return sheet_count, sheets_area_m2, sheets_weight_kg
+    return sheet_count, sheets_area_m2, sheets_weight_kg, sheet_w_mm, sheet_h_mm
 
 
 def sheet_weight_kg(leaf_display, density, volume_m3, area_m2, material_label):
@@ -971,12 +975,19 @@ def main():
 
         qty = len(obj_ids) if cat == u"fasteners" else 0
 
+        display_name = leaf_display
         if is_sheet_tag:
-            sheet_count, sheets_area_m2, sheets_weight_kg = sheet_nesting_totals(tag, leaf_display, is_stainless)
+            sheet_count, sheets_area_m2, sheets_weight_kg, sheet_w_mm, sheet_h_mm = sheet_nesting_totals(tag, leaf_display, is_stainless)
+            if sheet_count:
+                # "Л 2" -> "Л 2 - 1250х2500": размер листа-заготовки из раскроя
+                # (unroll_nest.py) добавляется к имени только в отображаемой
+                # строке - все расчёты (parse_dims, ключ Document User Text и
+                # т.п.) по-прежнему используют исходный leaf_display, без суффикса.
+                display_name = u"{0} - {1}х{2}".format(leaf_display, int(round(sheet_w_mm)), int(round(sheet_h_mm)))
         else:
             sheet_count, sheets_area_m2, sheets_weight_kg = 0, 0.0, 0.0
 
-        row = (leaf_display, weight_kg, total_area_m2, total_length_m, laser_len_m, total_volume_m3, qty,
+        row = (display_name, weight_kg, total_area_m2, total_length_m, laser_len_m, total_volume_m3, qty,
                sheet_count, sheets_area_m2, sheets_weight_kg, tag)
         rows_by_cat[cat].append(row)
 

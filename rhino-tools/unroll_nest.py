@@ -264,13 +264,27 @@ def _safe_delete(obj_id):
 
 def flatten_part_fast(obj_id, target_thickness):
     brep = rs.coercebrep(obj_id)
-    if brep is None or not brep.IsSolid: return None
+    if brep is None:
+        print(u"    [пропущен] объект {0}: не приводится к Brep (не Surface/Polysurface/Extrusion)".format(obj_id))
+        return None
+    if not brep.IsSolid:
+        print(u"    [пропущен] объект {0}: не твердотельный (IsSolid=False) - для развёртки лист "
+              u"должен быть настоящим 3D-телом реальной толщины, а не плоской поверхностью/кривой "
+              u"или незамкнутым телом".format(obj_id))
+        return None
 
     skin_faces = find_outer_shell_auto(brep, target_thickness)
-    if not skin_faces: return None
+    if not skin_faces:
+        print(u"    [пропущен] объект {0}: не найдена наружная обшивка толщиной {1} мм (взято из "
+              u"имени слоя) - проверьте, что РЕАЛЬНАЯ толщина этой детали в модели совпадает с "
+              u"толщиной, зашитой в имени слоя (при несовпадении луч-проверка обшивки не срабатывает)"
+              .format(obj_id, target_thickness))
+        return None
 
     flat_id = fast_unroll(brep, skin_faces)
-    if flat_id is None: return None
+    if flat_id is None:
+        print(u"    [пропущен] объект {0}: не удалось развернуть/сшить грани обшивки (fast_unroll)".format(obj_id))
+        return None
 
     # Масштабирование в мм
     scale_to_mm = get_scale_to_mm()
@@ -448,7 +462,14 @@ def process_material_layer(full_name, leaf_display, tag, y_offset):
     thickness = parse_thickness_mm(leaf_display)
     thickness_text = u"{} мм".format(thickness) if thickness is not None else u"не распознана"
 
-    print(u"\n--- {} | слой: '{}' | объектов: {} ---".format(category_title, leaf_display, len(ids)))
+    print(u"\n--- {} | слой: '{}' | объектов: {} | толщина: {} ---".format(
+        category_title, leaf_display, len(ids), thickness_text))
+
+    if thickness is None:
+        print(u"Внимание: не удалось распознать толщину листа из имени слоя '{0}' - в имени должно "
+              u"быть число (например 'Лист 8мм'). Раскрой для этого слоя пропущен, данные о "
+              u"количестве листов в ведомость не попадут.".format(leaf_display))
+        return 0.0
 
     sheet_w = rs.GetReal(u"[{}] Ширина листа, мм".format(leaf_display), 1500)
     if sheet_w is None: return 0.0
@@ -471,7 +492,11 @@ def process_material_layer(full_name, leaf_display, tag, y_offset):
             
     sc.doc.Views.RedrawEnabled = True
 
-    if not flat_parts: return 0.0
+    if not flat_parts:
+        print(u"Внимание: ни одна деталь на слое '{0}' не развернулась ({1} объект(ов) проверено, "
+              u"0 успешно) - см. причины пропуска по каждому объекту выше. В ведомость по этому "
+              u"слою данные о количестве/площади/весе листов не попадут.".format(leaf_display, len(ids)))
+        return 0.0
 
     print(u"Развёртка завершена. Начинается плотная раскладка на листы (MaxRects)...")
     sheets = nest_parts(flat_parts, sheet_w, sheet_h, GAP, ALLOW_ROTATION)
