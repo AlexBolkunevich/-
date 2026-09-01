@@ -273,12 +273,23 @@ def flatten_part_fast(obj_id, target_thickness):
               u"или незамкнутым телом".format(obj_id))
         return None
 
-    skin_faces = find_outer_shell_auto(brep, target_thickness)
+    # target_thickness (из имени слоя, например "8" из "Лист 8мм") - это ВСЕГДА
+    # миллиметры по конвенции имени слоя. Но find_outer_shell_auto кидает
+    # проверочный луч в РОДНЫХ единицах документа (метры/см/дюймы/...), а не в
+    # мм. Без пересчёта луч на "8" в документе с единицами "метры" улетает на
+    # 8 МЕТРОВ вместо 8 миллиметров - мимо детали, и обшивка не находится НИ У
+    # ОДНОЙ детали слоя сразу (ровно так это и выглядит: массовый, а не точечный
+    # отказ). scale_to_mm переводит документ -> мм, поэтому здесь нужен обратный
+    # пересчёт (мм -> документ), то есть деление.
+    scale_to_mm = get_scale_to_mm()
+    target_thickness_doc = target_thickness / scale_to_mm if scale_to_mm else target_thickness
+
+    skin_faces = find_outer_shell_auto(brep, target_thickness_doc)
     if not skin_faces:
-        print(u"    [пропущен] объект {0}: не найдена наружная обшивка толщиной {1} мм (взято из "
-              u"имени слоя) - проверьте, что РЕАЛЬНАЯ толщина этой детали в модели совпадает с "
-              u"толщиной, зашитой в имени слоя (при несовпадении луч-проверка обшивки не срабатывает)"
-              .format(obj_id, target_thickness))
+        print(u"    [пропущен] объект {0}: не найдена наружная обшивка толщиной {1} мм = {2} в единицах "
+              u"документа (взято из имени слоя) - проверьте, что РЕАЛЬНАЯ толщина этой детали в модели "
+              u"совпадает с толщиной, зашитой в имени слоя (при несовпадении луч-проверка обшивки не "
+              u"срабатывает)".format(obj_id, target_thickness, round(target_thickness_doc, 4)))
         return None
 
     flat_id = fast_unroll(brep, skin_faces)
@@ -286,8 +297,7 @@ def flatten_part_fast(obj_id, target_thickness):
         print(u"    [пропущен] объект {0}: не удалось развернуть/сшить грани обшивки (fast_unroll)".format(obj_id))
         return None
 
-    # Масштабирование в мм
-    scale_to_mm = get_scale_to_mm()
+    # Масштабирование в мм (scale_to_mm уже посчитан выше)
     if abs(scale_to_mm - 1.0) > 1e-6:
         rs.ScaleObject(flat_id, rg.Point3d(0,0,0), (scale_to_mm, scale_to_mm, scale_to_mm))
 
