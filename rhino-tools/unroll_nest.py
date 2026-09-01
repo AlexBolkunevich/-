@@ -10,6 +10,10 @@
   - Максимальная скорость: извлечение, сшивка и развёртка идут без обновления экрана.
   - ПЛОТНАЯ РАСКЛАДКА: Используется алгоритм MaxRects (BSSF) для упаковки деталей на листе.
     Детали сортируются по площади и укладываются в свободные ниши, что экономит материал.
+  - ПЛОСКИЕ ДЕТАЛИ БЕЗ РАЗВЁРТКИ: для деталей, которые уже плоские (не гнутые) -
+    базовые пластины, косынки, накладки - контур берётся напрямую с самой большой
+    плоской грани (см. try_flat_shortcut), без лучевого поиска обшивки и без
+    Unroller. Гнутые/фигурные детали по-прежнему разворачиваются полным конвейером.
 
 ДАННЫЕ О СЛОЯХ - ОБЩИЕ С export_to_excel.py:
   Распознавание слоёв (EXCLUDED_KEYWORDS, PREFIX_TAGS, classify_layer и т.п.)
@@ -262,6 +266,75 @@ def _safe_delete(obj_id):
     except:
         pass
 
+def try_flat_shortcut(brep):
+    """Если деталь УЖЕ плоская (не гнутая) - разворачивать нечего. Это самый
+    частый случай для толстого листа: базовые пластины, косынки, накладки -
+    просто пластина реальной толщины, без изгибов. Для такой детали
+    find_outer_shell_auto (лучевой поиск обшивки, рассчитанный на ГНУТЫЕ
+    детали) иногда не находит пару граней вообще - и это лишняя работа в
+    любом случае, раз разворачивать нечего.
+
+    Берём контур (внешний + все внутренние - отверстия/вырезы, чтобы не
+    потерять их в лазерной резке) самой большой ПЛОСКОЙ грани тела напрямую
+    и строим по нему плоскую копию - без ray-cast и без Unroller.
+
+    Возвращает id плоской копии или None, если деталь не подходит под этот
+    случай (тогда используется полный конвейер find_outer_shell_auto +
+    fast_unroll - значит, деталь действительно гнутая/фигурная)."""
+    best_face = None
+    best_area = -1.0
+    total_area = 0.0
+    for face in brep.Faces:
+        try:
+            amp = rg.AreaMassProperties.Compute(face)
+            area = amp.Area if amp else 0.0
+        except Exception:
+            area = 0.0
+        total_area += area
+        try:
+            if not face.IsPlanar(0.01):
+                continue
+        except Exception:
+            continue
+        if area > best_area:
+            best_area = area
+            best_face = face
+
+    if best_face is None or total_area <= 0:
+        return None
+    # Самая большая грань должна быть заметно больше остальных вместе взятых -
+    # так выглядит лицевая грань плоского листа (вторая большая грань - обычно
+    # почти такая же по площади задняя сторона, плюс тонкие боковые грани по
+    # периметру толщиной T). У гнутой/фигурной детали площадь размазана по
+    # многим граням, и такого явного "лидера" не будет.
+    if (best_area / total_area) < 0.35:
+        return None
+
+    plane_ok, plane = best_face.TryGetPlane(0.01)
+    if not plane_ok:
+        return None
+
+    loop_curves = []
+    for loop in best_face.Loops:
+        crv = loop.To3dCurve()
+        if crv is not None:
+            loop_curves.append(crv)
+    if not loop_curves:
+        return None
+
+    tol = sc.doc.ModelAbsoluteTolerance if sc.doc.ModelAbsoluteTolerance > 0 else 0.001
+    xf = rg.Transform.PlaneToPlane(plane, rg.Plane.WorldXY)
+    flat_curves = []
+    for crv in loop_curves:
+        dup = crv.DuplicateCurve()
+        dup.Transform(xf)
+        flat_curves.append(dup)
+
+    flat_breps = rg.Brep.CreatePlanarBreps(flat_curves, tol)
+    if not flat_breps:
+        return None
+    return sc.doc.Objects.AddBrep(flat_breps[0])
+
 def flatten_part_fast(obj_id, target_thickness):
     brep = rs.coercebrep(obj_id)
     if brep is None:
@@ -284,18 +357,25 @@ def flatten_part_fast(obj_id, target_thickness):
     scale_to_mm = get_scale_to_mm()
     target_thickness_doc = target_thickness / scale_to_mm if scale_to_mm else target_thickness
 
-    skin_faces = find_outer_shell_auto(brep, target_thickness_doc)
-    if not skin_faces:
-        print(u"    [пропущен] объект {0}: не найдена наружная обшивка толщиной {1} мм = {2} в единицах "
-              u"документа (взято из имени слоя) - проверьте, что РЕАЛЬНАЯ толщина этой детали в модели "
-              u"совпадает с толщиной, зашитой в имени слоя (при несовпадении луч-проверка обшивки не "
-              u"срабатывает)".format(obj_id, target_thickness, round(target_thickness_doc, 4)))
-        return None
+    # Сначала пробуем короткий путь для уже плоских (не гнутых) деталей - самый
+    # частый случай для толстого листа (пластины, косынки). Разворачивать
+    # нечего, контур берём напрямую с самой большой плоской грани.
+    flat_id = try_flat_shortcut(brep)
+    if flat_id is not None:
+        print(u"    [плоская деталь] объект {0}: уже плоская, контур взят напрямую (без развёртки)".format(obj_id))
+    else:
+        skin_faces = find_outer_shell_auto(brep, target_thickness_doc)
+        if not skin_faces:
+            print(u"    [пропущен] объект {0}: не найдена наружная обшивка толщиной {1} мм = {2} в единицах "
+                  u"документа (взято из имени слоя) - проверьте, что РЕАЛЬНАЯ толщина этой детали в модели "
+                  u"совпадает с толщиной, зашитой в имени слоя (при несовпадении луч-проверка обшивки не "
+                  u"срабатывает)".format(obj_id, target_thickness, round(target_thickness_doc, 4)))
+            return None
 
-    flat_id = fast_unroll(brep, skin_faces)
-    if flat_id is None:
-        print(u"    [пропущен] объект {0}: не удалось развернуть/сшить грани обшивки (fast_unroll)".format(obj_id))
-        return None
+        flat_id = fast_unroll(brep, skin_faces)
+        if flat_id is None:
+            print(u"    [пропущен] объект {0}: не удалось развернуть/сшить грани обшивки (fast_unroll)".format(obj_id))
+            return None
 
     # Масштабирование в мм (scale_to_mm уже посчитан выше)
     if abs(scale_to_mm - 1.0) > 1e-6:
