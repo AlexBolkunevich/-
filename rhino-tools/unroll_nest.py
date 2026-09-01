@@ -48,6 +48,7 @@ from export_to_excel import (
     classify_layer,
     is_excluded,
     nesting_usertext_key,
+    RESULT_LAYER_ROOT,
 )
 
 # ----------------------------------------------------------------------
@@ -57,7 +58,11 @@ from export_to_excel import (
 GAP = 10.0
 SHEET_SPACING = 100.0
 GROUP_SPACING = 300.0
-RESULT_LAYER_ROOT = u"Раскрой"
+# RESULT_LAYER_ROOT ("Раскрой") импортируется из export_to_excel.py, а не
+# определяется здесь - export_to_excel.py по этому же значению ИСКЛЮЧАЕТ такие
+# слои из ведомости (иначе слой "Раскрой::Лист 2" задваивал бы позицию "Лист 2").
+# Если когда-нибудь понадобится переименовать корневой слой раскроя - меняйте
+# только в export_to_excel.py.
 
 ALLOW_ROTATION = True
 
