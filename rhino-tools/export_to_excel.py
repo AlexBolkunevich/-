@@ -169,6 +169,7 @@ from business_material_map import (
     adjust_bare_row_refs,
     SUMMARY_SHEET_NAME,
     SUMMARY_TABLE_NAME,
+    SUMMARY_CATEGORY_COL,
     SUMMARY_NAME_COL,
     SUMMARY_UNIT_COL,
     SUMMARY_PRICE_COL,
@@ -177,6 +178,7 @@ from business_material_map import (
     sheet_material_name,
     laser_cut_material_name,
     find_column_by_prefix_and_thickness,
+    tag_summary_category,
 )
 
 # ======================= НАСТРОЙКИ (правьте под себя) =======================
@@ -1043,13 +1045,20 @@ def _insert_table_row_before_totals(ws, tbl):
     return new_row, template_row
 
 
-def _ensure_summary_material(daily_wb, material_name, unit, report):
+def _ensure_summary_material(daily_wb, material_name, unit, tag, report):
     """Если material_name уже есть в SUMMARY_SHEET_NAME (по точному
     совпадению названия) - ничего не делает. Если нет - дописывает новую
-    строку (название + единица измерения), ЦЕНУ оставляет пустой и красит
-    ячейку цены в MISSING_PRICE_FILL_RGB - сигнал "впишите цену вручную".
-    Ошибки здесь НЕ прерывают перенос в БазаДанных3 (это вспомогательный,
-    а не основной шаг) - только сообщение в report."""
+    строку (категория по tag_summary_category(tag), название, единица
+    измерения) через ListRows.Add() - таблица "Материалы" не хранит
+    заранее пронумерованные пустые строки (в отличие от старой "Таблица54"
+    - это и была одна из причин, почему в неё было "неудобно добавлять"),
+    поэтому строка добавляется НАСТОЯЩИМ добавлением строки в Excel-таблицу:
+    Excel сам протягивает в неё формулу колонки "№" (=ROW()-1) и формат
+    строки. ЦЕНУ оставляет пустой и красит ячейку в MISSING_PRICE_FILL_RGB -
+    сигнал "впишите вручную" (это же поймает и условное форматирование листа
+    на будущее, если кто-то потом сотрёт цену). Ошибки здесь НЕ прерывают
+    перенос в БазаДанных3 (это вспомогательный, а не основной шаг) - только
+    сообщение в report."""
     try:
         sm_ws = None
         for i in range(1, daily_wb.Worksheets.Count + 1):
@@ -1073,30 +1082,20 @@ def _ensure_summary_material(daily_wb, material_name, unit, report):
         last_row = tbl.Range.Row + tbl.Range.Rows.Count - 1
         first_col = tbl.Range.Column
         name_col = first_col + SUMMARY_NAME_COL - 1
-        unit_col = first_col + SUMMARY_UNIT_COL - 1
-        price_col = first_col + SUMMARY_PRICE_COL - 1
 
-        target_row = None
         for r in range(first_row, last_row + 1):
             v = sm_ws.Cells(r, name_col).Value2
             if isinstance(v, _TEXT_TYPES) and v.strip() == material_name:
                 return  # уже есть - ничего делать не нужно
-            if target_row is None and v in (None, u""):
-                target_row = r  # первая свободная (пронумерованная, но пустая) строка шаблона
 
-        if target_row is None:
-            # свободных заранее пронумерованных строк не осталось - расширяем таблицу на одну
-            new_last = last_row + 1
-            new_range = sm_ws.Range(sm_ws.Cells(tbl.Range.Row, first_col),
-                                     sm_ws.Cells(new_last, first_col + tbl.Range.Columns.Count - 1))
-            tbl.Resize(new_range)
-            target_row = new_last
-            try:
-                existing_no = sm_ws.Cells(last_row, first_col).Value2
-                sm_ws.Cells(target_row, first_col).Value2 = int(existing_no) + 1
-            except Exception:
-                pass
+        new_list_row = tbl.ListRows.Add()
+        target_row = new_list_row.Range.Row
 
+        category_col = first_col + SUMMARY_CATEGORY_COL - 1
+        unit_col = first_col + SUMMARY_UNIT_COL - 1
+        price_col = first_col + SUMMARY_PRICE_COL - 1
+
+        sm_ws.Cells(target_row, category_col).Value2 = tag_summary_category(tag)
         sm_ws.Cells(target_row, name_col).Value2 = material_name
         sm_ws.Cells(target_row, unit_col).Value2 = unit
         sm_ws.Cells(target_row, price_col).Interior.Color = _excel_color(*MISSING_PRICE_FILL_RGB)
@@ -1231,13 +1230,13 @@ def merge_into_daily_workbook(excel, daily_path, spec_wb, code, title, qty, dims
         filled_cols = set([first_col, first_col + 1, first_col + 2])
         sheet_ref_prefix = u"'{0}'!".format(sheet_tab_name)
 
-        def link_exact(material_name, cell_ref, unit, note):
+        def link_exact(material_name, cell_ref, unit, tag, note):
             col = None
             for c, txt in header_texts:
                 if txt == material_name:
                     col = c
                     break
-            _ensure_summary_material(daily_wb, material_name, unit, report)
+            _ensure_summary_material(daily_wb, material_name, unit, tag, report)
             if col is None:
                 report.append(u"  - пропущено: '{0}' - в {1} нет такой колонки, впишите вручную "
                                u"({2})".format(material_name, BUSINESS_TABLE_NAME, note))
@@ -1250,17 +1249,17 @@ def merge_into_daily_workbook(excel, daily_path, spec_wb, code, title, qty, dims
         main_info = category_row_info.get(u"main")
         if main_info is not None:
             if main_l_thickness_rows:
-                link_exact(u"Металл СТ3", u"L{0}".format(main_info[u"itogo10"]), u"кг",
+                link_exact(u"Металл СТ3", u"L{0}".format(main_info[u"itogo10"]), u"кг", u"t",
                            u"главный блок, объединённый вес профилей+листов ИТОГО+10%")
             else:
-                link_exact(u"Металл СТ3", u"C{0}".format(main_info[u"itogo10"]), u"кг",
+                link_exact(u"Металл СТ3", u"C{0}".format(main_info[u"itogo10"]), u"кг", u"t",
                            u"главный блок, вес ИТОГО+10%")
 
         # --- Бетон ---
         beton_info = category_row_info.get(u"beton")
         if beton_info is not None and u"beton" in CATEGORY_LINK_MAP:
             mat_name, col_letter = CATEGORY_LINK_MAP[u"beton"]
-            link_exact(mat_name, u"{0}{1}".format(col_letter, beton_info[u"itogo10"]), u"кг",
+            link_exact(mat_name, u"{0}{1}".format(col_letter, beton_info[u"itogo10"]), u"кг", u"beton",
                        u"бетон, вес ИТОГО+10%")
 
         # --- АКП / поликарбонат - только если в блоке ОДНА толщина ---
@@ -1283,7 +1282,7 @@ def merge_into_daily_workbook(excel, daily_path, spec_wb, code, title, qty, dims
                     material_name = txt
                     break
             canon_name = material_name or sheet_material_name(cat, thickness)
-            _ensure_summary_material(daily_wb, canon_name, u"м2", report)
+            _ensure_summary_material(daily_wb, canon_name, u"м2", cat, report)
             if col is None:
                 report.append(u"  - пропущено: '{0}' - в {1} нет колонки под эту толщину, впишите "
                                u"вручную".format(canon_name, BUSINESS_TABLE_NAME))
@@ -1320,7 +1319,7 @@ def merge_into_daily_workbook(excel, daily_path, spec_wb, code, title, qty, dims
                 if txt == laser_name:
                     col = c
                     break
-            _ensure_summary_material(daily_wb, laser_name, u"м/пог", report)
+            _ensure_summary_material(daily_wb, laser_name, u"м/пог", u"laser", report)
             if col is None:
                 report.append(u"  - пропущено: '{0}' - в {1} нет такой колонки, впишите вручную "
                                u"({2})".format(laser_name, BUSINESS_TABLE_NAME, note))
