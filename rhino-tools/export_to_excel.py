@@ -1500,6 +1500,12 @@ def main():
     if not business_path:
         print(u"Перенос в бизнес-таблицу отменён - файл не выбран.")
         return
+    if not os.path.isfile(business_path):
+        print(u"ОШИБКА: файл '{0}' не найден на диске - перенос отменён. Нужен ПУТЬ К УЖЕ "
+              u"СУЩЕСТВУЮЩЕМУ бизнес-файлу с готовой таблицей '{1}' (например '_______12.08.xlsx') - "
+              u"этот скрипт не умеет создавать такую таблицу с нуля, проверьте, что выбрали "
+              u"правильный существующий файл, а не ввели имя нового.".format(business_path, BUSINESS_TABLE_NAME))
+        return
 
     default_name = os.path.splitext(os.path.basename(save_path))[0] if save_path else u"Товар"
     product_name = rs.GetString(u"Название товара для бизнес-таблицы", default_name)
@@ -1524,8 +1530,9 @@ def main():
         backup_path = _make_backup_copy(business_path)
         print(u"Резервная копия бизнес-файла создана на случай ошибки: {0}".format(backup_path))
     except Exception as ex:
-        print(u"ВНИМАНИЕ: не удалось сделать резервную копию бизнес-файла ({0}) - "
-              u"перенос ОТМЕНЁН, проверьте права доступа к папке".format(ex))
+        print(u"ВНИМАНИЕ: не удалось сделать резервную копию бизнес-файла ({0}) - перенос ОТМЕНЁН. "
+              u"Возможные причины: нет прав на запись в эту папку, не хватает места на диске, "
+              u"или файл сейчас занят другой программой.".format(ex))
         return
 
     ok = merge_into_business_workbook(excel, business_path, product_name, qty, dims, values, merge_report)
