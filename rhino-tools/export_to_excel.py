@@ -38,6 +38,15 @@ Rhino 8 macro: экспорт спецификации по слоям в Excel.
        среди настоящих профилей - теперь всегда отдельным блоком в самом низу.
   Шапка таблицы - бледно-оранжевая. Сквозная нумерация позиций в столбце "№".
 
+  Рядом с сохранённым .xlsx (тот же путь, расширение заменено на
+  ".summary.json") пишется машиночитаемая сводка ИТОГОВ ПО ТЕГАМ
+  (не по отдельным слоям) - вес/площадь/листы по каждой паре (тег,
+  нержавейка). Она нужна merge_specs_to_business.py (см. в этой же папке),
+  который переносит такие сводки С НЕСКОЛЬКИХ моделей новыми строками в
+  бизнес-таблицу (напр. "_______12.08.xlsx", таблица БазаДанных3 на листе
+  "Расчетный"). Если не удалось сохранить .xlsx (путь не указан) - сводка
+  тоже не пишется, это не ошибка.
+
 КАК ЗАПУСТИТЬ:
   1. В Rhino 8 введите команду:  EditPythonScript
   2. File > Open... выберите этот файл, либо просто вставьте его содержимое.
@@ -101,6 +110,9 @@ import Rhino
 import System
 import re
 import math
+import io
+import json
+import os
 
 # ======================= НАСТРОЙКИ (правьте под себя) =======================
 
@@ -869,6 +881,19 @@ def main():
     for cat in CATEGORY_ORDER:
         rows_by_cat[cat] = []
 
+    # Сводка по тегам (не по отдельным слоям) - для merge_specs_to_business.py,
+    # который переносит итоги из НЕСКОЛЬКИХ моделей в бизнес-таблицу
+    # (БазаДанных3 в _______12.08.xlsx). В отличие от rows_by_cat (для
+    # отображения в самой спецификации, сгруппировано по категориям
+    # заливки), здесь группировка по (tag, is_stainless) - именно этот
+    # разрез нужен merge-скрипту, чтобы не путать, например, вес трубы
+    # (тег "t", должен уйти в "Металл СТ3") с весом профлиста (тег
+    # "proflist", уходит в отдельный "Профлист..." - но профлист не
+    # умеет считать кол-во листов, поэтому в бизнес-таблицу не
+    # переносится, а метка "unknown" нужна, чтобы предупредить
+    # пользователя о нераспознанных слоях в этой же сводке.
+    summary_by_key = {}
+
     print(u"Всего слоёв в документе: {0}".format(len(layer_names)))
     for n in layer_names:
         print(u"  найден слой: '{0}'".format(n))
@@ -991,12 +1016,54 @@ def main():
                sheet_count, sheets_area_m2, sheets_weight_kg, tag)
         rows_by_cat[cat].append(row)
 
+        summary_key = (tag if tag is not None else u"unknown", is_stainless)
+        if summary_key not in summary_by_key:
+            summary_by_key[summary_key] = {
+                u"tag": summary_key[0],
+                u"is_stainless": is_stainless,
+                u"weight_kg": 0.0,
+                u"area_m2": 0.0,
+                u"length_m": 0.0,
+                u"volume_m3": 0.0,
+                u"sheet_count": 0,
+                u"sheets_area_m2": 0.0,
+                u"sheets_weight_kg": 0.0,
+                u"layers": [],
+            }
+        entry = summary_by_key[summary_key]
+        entry[u"weight_kg"] += weight_kg
+        entry[u"area_m2"] += total_area_m2
+        entry[u"length_m"] += total_length_m
+        entry[u"volume_m3"] += total_volume_m3
+        entry[u"sheet_count"] += sheet_count
+        entry[u"sheets_area_m2"] += sheets_area_m2
+        entry[u"sheets_weight_kg"] += sheets_weight_kg
+        entry[u"layers"].append(leaf_display)
+
     total_rows = sum(len(rows_by_cat[c]) for c in CATEGORY_ORDER)
     if total_rows == 0:
         print(u"Нет данных для экспорта (все слои пустые или исключены).")
         return
 
     save_path = rs.SaveFileName("Сохранить спецификацию как", "Excel Files (*.xlsx)|*.xlsx||", None, "Спецификация.xlsx")
+
+    if save_path:
+        summary_path = os.path.splitext(save_path)[0] + u".summary.json"
+        try:
+            summary_data = {
+                u"generated_from": save_path,
+                u"materials": list(summary_by_key.values()),
+            }
+            # ensure_ascii=True -> чистый ASCII на выходе (кириллица уйдёт как \uXXXX),
+            # это не портит JSON и снимает всю py2/py3-возню с unicode/str при записи в файл.
+            with io.open(summary_path, "w", encoding="utf-8") as f:
+                f.write(json.dumps(summary_data, ensure_ascii=True, indent=2))
+            print(u"Сводка по материалам для merge_specs_to_business.py сохранена: {0}".format(summary_path))
+        except Exception as ex:
+            print(u"Внимание: не удалось сохранить сводку по материалам (.summary.json): {0}".format(ex))
+    else:
+        print(u"Внимание: путь сохранения не указан - сводка по материалам (.summary.json) "
+              u"для merge_specs_to_business.py не создана (нечего называть).")
 
     excel_type = System.Type.GetTypeFromProgID("Excel.Application")
     if excel_type is None:
