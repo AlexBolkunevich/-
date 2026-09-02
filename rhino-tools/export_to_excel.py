@@ -48,18 +48,38 @@ Rhino 8 macro: экспорт спецификации по слоям в Excel.
   тоже не пишется, это не ошибка.
 
   СРАЗУ ПОСЛЕ сохранения спецификации скрипт спрашивает (да/нет), перенести
-  ли эти же данные новой строкой в бизнес-таблицу - прямо здесь, через
-  COM-автоматизацию того же Excel, без отдельного запуска merge_specs_to_
-  business.py и без Python-пакетов (openpyxl и т.п. внутри Rhino всё равно
-  недоступны). Ответ "нет" (или Esc) - ничего, кроме уже сохранённой
-  спецификации, не происходит, как раньше. Ответ "да" - спрашивает путь к
-  УЖЕ СУЩЕСТВУЮЩЕМУ бизнес-файлу (каждый раз заново, ничего не запоминается
-  между запусками), делает его резервную копию рядом (на случай ошибки) и
-  редактирует книгу ПРЯМО В НЕЙ, но НЕ сохраняет сама - оставляет открытой,
-  проверьте новую строку и сохраните вручную (Ctrl+S). Правила переноса
-  (какой тег в какую колонку, что не переносится) - см. merge_into_business_
-  workbook() ниже и docstring business_material_map.py (общий для обоих
-  путей переноса - и этого, и merge_specs_to_business.py).
+  ли её в СЕГОДНЯШНИЙ РАСЧЁТ - прямо здесь, через COM-автоматизацию того же
+  Excel, без Python-пакетов (openpyxl внутри Rhino всё равно недоступен).
+  Ответ "нет" (или Esc) - ничего, кроме уже сохранённой спецификации, не
+  происходит. Ответ "да":
+    1. Спрашивает РАБОЧУЮ ПАПКУ (там должен лежать файл-шаблон - имя
+       содержит "ШАБЛОН" - и/или уже начатые дневные расчёты).
+    2. Ищет в этой папке файл "Таблица расчёта_<сегодняшняя дата>.xlsx".
+       Если его ещё нет - делает копию шаблона под этим именем (новый
+       расчёт на сегодня). Если уже есть (кто-то уже переносил в него
+       сегодня) - открывает и делает его резервную копию (на случай
+       ошибки).
+    3. Спрашивает код товара (для имени листа, например "ВПСД-1.1") и
+       название - лист текущей спецификации ("Спецификация") копируется в
+       дневной расчёт под именем "<код>-Спецификация".
+    4. В таблицу БазаДанных3 листа "Расчетный" дописывается НОВАЯ СТРОКА -
+       но материалы в ней это НЕ готовые числа, а ФОРМУЛЫ-ССЫЛКИ на
+       конкретные ячейки только что встроенного листа спецификации
+       (например "='ВПСД-1.1-Спецификация'!L14") - поправишь строку в
+       спецификации, пересчитается и здесь. Какой тег в какую колонку и
+       по какой ячейке - см. merge_into_daily_workbook() ниже и докстринг
+       business_material_map.py.
+    5. Если материал, на который скрипт собирается сослаться, отсутствует
+       в листе "сводная материалов" - строка туда добавляется автоматически
+       (название + единица измерения), ЦЕНА остаётся пустой и подсвечена -
+       впишите её вручную.
+  Книга дневного расчёта НЕ сохраняется скриптом сама - остаётся открытой,
+  проверьте новую строку/лист и сохраните вручную (Ctrl+S).
+
+  Отдельно остаётся merge_specs_to_business.py (см. в этой же папке) -
+  офлайн-перенос через openpyxl (СТАРЫЙ механизм, готовыми числами, без
+  встраивания листа спецификации) для запуска вне Rhino, если такой сценарий
+  когда-нибудь понадобится - но основной путь теперь этот.
 
 КАК ЗАПУСТИТЬ:
   1. В Rhino 8 введите команду:  EditPythonScript
@@ -146,8 +166,17 @@ from business_material_map import (
     SHEET_NAME as BUSINESS_SHEET_NAME,
     TABLE_NAME as BUSINESS_TABLE_NAME,
     MATERIAL_LABEL_ROW as BUSINESS_MATERIAL_LABEL_ROW,
-    build_row_values as business_build_row_values,
     adjust_bare_row_refs,
+    SUMMARY_SHEET_NAME,
+    SUMMARY_TABLE_NAME,
+    SUMMARY_NAME_COL,
+    SUMMARY_UNIT_COL,
+    SUMMARY_PRICE_COL,
+    MISSING_PRICE_FILL_RGB,
+    CATEGORY_LINK_MAP,
+    sheet_material_name,
+    laser_cut_material_name,
+    find_column_by_prefix_and_thickness,
 )
 
 # ======================= НАСТРОЙКИ (правьте под себя) =======================
@@ -919,11 +948,13 @@ def _excel_col_letter(col):
 
 
 def _make_backup_copy(path):
-    """Резервная копия бизнес-файла РЯДОМ с ним, с меткой времени в имени -
-    чистая подстраховка перед правкой в самой книге через COM (см.
-    merge_into_business_workbook): книга правится НА МЕСТЕ, а не сохраняется
+    """Резервная копия файла РЯДОМ с ним, с меткой времени в имени - чистая
+    подстраховка перед правкой в самой книге через COM (см.
+    merge_into_daily_workbook): книга правится НА МЕСТЕ, а не сохраняется
     отдельным файлом (так решил пользователь), поэтому одноразовая копия
-    "на всякий случай" - единственная защита от испорченной книги."""
+    "на всякий случай" - единственная защита от испорченной книги. Делается
+    только для УЖЕ СУЩЕСТВОВАВШЕГО дневного расчёта - для только что
+    созданной копии шаблона это не нужно (она и так одноразовая копия)."""
     base, ext = os.path.splitext(path)
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     backup_path = u"{0}.backup_{1}{2}".format(base, stamp, ext)
@@ -931,59 +962,242 @@ def _make_backup_copy(path):
     return backup_path
 
 
-def merge_into_business_workbook(excel, business_path, product_name, qty, dims, values, report):
-    """Дописывает НОВУЮ СТРОКУ товара в таблицу BUSINESS_TABLE_NAME на листе
-    BUSINESS_SHEET_NAME файла business_path - через ТОТ ЖЕ запущенный Excel
-    (excel), которым export_to_excel.py уже пользуется для спецификации.
-    Правит книгу НА МЕСТЕ (открывает существующий файл и пишет прямо в него -
-    так решил пользователь), но НЕ сохраняет её сама - книга остаётся
-    открытой в Excel, чтобы человек проверил новую строку глазами и сохранил
-    сам (Ctrl+S). values - dict материал->число (см. business_material_map.
-    build_row_values). Возвращает True/False (успех), report - список строк
-    для печати в консоль Rhino (что перенесено/пропущено, и итоговый статус).
+def _excel_color(r, g, b):
+    return r + (g * 256) + (b * 65536)
 
-    Логика идентична merge_specs_to_business.py (openpyxl-версия для запуска
-    вне Rhino) - см. его докстринг за подробным описанием тех же правил
-    (сопоставление тег->колонка, что не переносится и почему). Отличие
-    только в механике самой правки: там - библиотека openpyxl и ручной сдвиг
-    строки "Итого"/хвоста под таблицей регулярными выражениями по тексту
-    формул; здесь - НАСТОЯЩИЙ Excel через COM, поэтому physical Rows(...).
-    Insert() САМ пересчитывает и поправляет ВСЕ формулы во всей книге,
-    которые ссылались на сдвинутые строки (это делает Excel, не наш код) -
-    надёжнее, чем регулярка по тексту, но код НЕ протестирован живым Excel
-    (в среде разработки Windows/Excel/Rhino недоступны) - проверьте
-    результат внимательно при первом использовании."""
+
+DAILY_FILE_PREFIX = u"Таблица расчёта_"
+DAILY_FILE_DATE_FMT = "%d.%m.%Y"
+
+
+def resolve_daily_workbook_path(work_folder):
+    """Путь к сегодняшнему расчёту в work_folder - "<DAILY_FILE_PREFIX><ДД.ММ.ГГГГ>.xlsx".
+    Если такой файл уже есть - возвращает его (False = не создавали заново).
+    Если нет - ищет в той же папке файл-ШАБЛОН (имя содержит "ШАБЛОН",
+    без учёта регистра) и делает с него копию под сегодняшним именем
+    (True = создали). Кидает Exception с понятным текстом, если ни того,
+    ни другого нет."""
+    today_str = datetime.datetime.now().strftime(DAILY_FILE_DATE_FMT)
+    daily_name = u"{0}{1}.xlsx".format(DAILY_FILE_PREFIX, today_str)
+    daily_path = os.path.join(work_folder, daily_name)
+    if os.path.isfile(daily_path):
+        return daily_path, False
+
+    template_path = None
+    try:
+        for fname in os.listdir(work_folder):
+            if fname.startswith(u"~$"):
+                continue  # временный файл-замок открытого в Excel документа
+            if fname.lower().endswith(u".xlsx") and u"ШАБЛОН" in fname.upper():
+                template_path = os.path.join(work_folder, fname)
+                break
+    except Exception as ex:
+        raise Exception(u"не удалось прочитать папку '{0}': {1}".format(work_folder, ex))
+
+    if template_path is None:
+        raise Exception(
+            u"в папке '{0}' нет ни сегодняшнего расчёта ('{1}'), ни файла-шаблона (имя должно "
+            u"содержать 'ШАБЛОН') - положите шаблон в эту папку или выберите папку, где он "
+            u"лежит".format(work_folder, daily_name))
+
+    shutil.copy2(template_path, daily_path)
+    return daily_path, True
+
+
+def _insert_table_row_before_totals(ws, tbl):
+    """НАСТОЯЩАЯ вставка строки в Excel (Rows(...).Insert) на позиции строки
+    "Итого" таблицы tbl (если она есть - ShowTotals=True) - в отличие от
+    ручного сдвига ячеек текстом (как в merge_specs_to_business.py/openpyxl),
+    сам Excel пересчитывает и поправляет ВСЕ формулы во всей книге, которые
+    ссылались на сдвинутые строки, а не только в заранее известном блоке -
+    надёжнее, но код НЕ протестирован живым Excel (см. докстринг
+    merge_into_daily_workbook). Возвращает (new_row, template_row) - новая
+    (свободная) строка для товара и строка-образец форматирования/формул
+    (последняя НАСТОЯЩАЯ строка товара, которую вставка не тронула)."""
     xlShiftDown = -4121
+    header_row = tbl.HeaderRowRange.Row
+    first_col = tbl.Range.Column
+    last_col = first_col + tbl.Range.Columns.Count - 1
+    has_totals = bool(tbl.ShowTotals)
+
+    if has_totals:
+        totals_row = tbl.TotalsRowRange.Row
+        data_last_row = totals_row - 1
+    else:
+        totals_row = None
+        data_last_row = tbl.Range.Row + tbl.Range.Rows.Count - 1
+
+    template_row = data_last_row
+
+    if has_totals:
+        ws.Rows(totals_row).Insert(xlShiftDown)
+        new_row = totals_row
+        new_totals_row = totals_row + 1
+        new_range = ws.Range(ws.Cells(header_row, first_col), ws.Cells(new_totals_row, last_col))
+        tbl.Resize(new_range)
+    else:
+        new_row = data_last_row + 1
+        new_range = ws.Range(ws.Cells(header_row, first_col), ws.Cells(new_row, last_col))
+        tbl.Resize(new_range)
+
+    return new_row, template_row
+
+
+def _ensure_summary_material(daily_wb, material_name, unit, report):
+    """Если material_name уже есть в SUMMARY_SHEET_NAME (по точному
+    совпадению названия) - ничего не делает. Если нет - дописывает новую
+    строку (название + единица измерения), ЦЕНУ оставляет пустой и красит
+    ячейку цены в MISSING_PRICE_FILL_RGB - сигнал "впишите цену вручную".
+    Ошибки здесь НЕ прерывают перенос в БазаДанных3 (это вспомогательный,
+    а не основной шаг) - только сообщение в report."""
+    try:
+        sm_ws = None
+        for i in range(1, daily_wb.Worksheets.Count + 1):
+            if daily_wb.Worksheets(i).Name == SUMMARY_SHEET_NAME:
+                sm_ws = daily_wb.Worksheets(i)
+                break
+        if sm_ws is None:
+            report.append(u"  ВНИМАНИЕ: в дневном расчёте нет листа '{0}' - '{1}' туда не добавлен".format(
+                SUMMARY_SHEET_NAME, material_name))
+            return
+        try:
+            tbl = sm_ws.ListObjects(SUMMARY_TABLE_NAME)
+        except Exception:
+            tbl = None
+        if tbl is None:
+            report.append(u"  ВНИМАНИЕ: на листе '{0}' нет таблицы '{1}' - '{2}' туда не добавлен".format(
+                SUMMARY_SHEET_NAME, SUMMARY_TABLE_NAME, material_name))
+            return
+
+        first_row = tbl.Range.Row + 1  # первая строка ПОСЛЕ заголовка таблицы
+        last_row = tbl.Range.Row + tbl.Range.Rows.Count - 1
+        first_col = tbl.Range.Column
+        name_col = first_col + SUMMARY_NAME_COL - 1
+        unit_col = first_col + SUMMARY_UNIT_COL - 1
+        price_col = first_col + SUMMARY_PRICE_COL - 1
+
+        target_row = None
+        for r in range(first_row, last_row + 1):
+            v = sm_ws.Cells(r, name_col).Value2
+            if isinstance(v, _TEXT_TYPES) and v.strip() == material_name:
+                return  # уже есть - ничего делать не нужно
+            if target_row is None and v in (None, u""):
+                target_row = r  # первая свободная (пронумерованная, но пустая) строка шаблона
+
+        if target_row is None:
+            # свободных заранее пронумерованных строк не осталось - расширяем таблицу на одну
+            new_last = last_row + 1
+            new_range = sm_ws.Range(sm_ws.Cells(tbl.Range.Row, first_col),
+                                     sm_ws.Cells(new_last, first_col + tbl.Range.Columns.Count - 1))
+            tbl.Resize(new_range)
+            target_row = new_last
+            try:
+                existing_no = sm_ws.Cells(last_row, first_col).Value2
+                sm_ws.Cells(target_row, first_col).Value2 = int(existing_no) + 1
+            except Exception:
+                pass
+
+        sm_ws.Cells(target_row, name_col).Value2 = material_name
+        sm_ws.Cells(target_row, unit_col).Value2 = unit
+        sm_ws.Cells(target_row, price_col).Interior.Color = _excel_color(*MISSING_PRICE_FILL_RGB)
+        report.append(u"  (в '{0}' добавлена строка {1}: '{2}' [{3}] - ЦЕНА НЕ ЗАПОЛНЕНА, "
+                       u"ячейка подсвечена)".format(SUMMARY_SHEET_NAME, target_row, material_name, unit))
+    except Exception as ex:
+        report.append(u"  ВНИМАНИЕ: не удалось проверить/добавить '{0}' в '{1}': {2}".format(
+            material_name, SUMMARY_SHEET_NAME, ex))
+
+
+def merge_into_daily_workbook(excel, daily_path, spec_wb, code, title, qty, dims,
+                               category_row_info, main_l_thickness_rows,
+                               sheet_thickness_rows, summary_by_key, report):
+    """Встраивает лист спецификации (spec_wb, уже открыт этим же export_to_
+    excel.py) как отдельный лист "<code>-Спецификация" в дневной расчёт
+    daily_path, и дописывает НОВУЮ СТРОКУ товара в BUSINESS_TABLE_NAME - но,
+    В ОТЛИЧИЕ от прежней версии (см. историю коммитов), не готовыми числами,
+    а ФОРМУЛАМИ, которые ссылаются на конкретные ячейки только что
+    встроенного листа спецификации (например "='ВПСД-1.1-Спецификация'!L14").
+    Так бизнес-таблица остаётся "живой" - поправишь строку в спецификации,
+    пересчитается и здесь, без повторного переноса.
+
+    Правит книгу НА МЕСТЕ (открывает daily_path и пишет прямо в него), но
+    НЕ сохраняет её сама - книга остаётся открытой в Excel, чтобы человек
+    проверил новую строку и сохранил сам (Ctrl+S).
+
+    Какие материалы переносятся:
+      - "Металл СТ3"  - объединённый вес ВСЕГО металла главного блока
+        (профили/двутавр/швеллер/профлист по факту + лист по реальным
+        закупаемым заготовкам) - см. доп. колонку L, которую main() пишет
+        в строки ИТОГО/ИТОГО+10% блока "main".
+      - "ВБЛ (архитектурный бетон)" - вес блока "beton", ИТОГО+10%.
+      - АКП/поликарбонат - площадь листов (колонка J) блока akp/mp,
+        ИТОГО+10% - ТОЛЬКО если в блоке одна толщина (если смешаны разные
+        толщины АКП/поликарбоната в одной модели - пропускается, впишите
+        вручную, автоматически такое не разделить).
+      - "Лазерная резка N,0 мм" - для каждой отдельной толщины листового
+        металла - ПРЯМАЯ ссылка на резку КОНКРЕТНОЙ строки этой толщины
+        (не сумма блока - у каждой толщины своя строка).
+    Что НЕ переносится (только отчёт): нержавейка (нет колонки "Металл
+    нерж." в БазаДанных3), позиции блока "Нераспознано" (нет способа
+    угадать, к какому материалу они относятся - остаются в самой
+    спецификации, впишите нужное вручную при необходимости).
+
+    Если materiалу, который скрипт собирается сослаться, ещё нет в листе
+    "сводная материалов" - строка туда добавляется автоматически (название
+    + единица измерения), ЦЕНА остаётся пустой и подсвечивается - см.
+    _ensure_summary_material.
+
+    Возвращает True/False (успех). report - список строк для печати в
+    консоль Rhino. КОД НЕ ПРОВЕРЕН живым Excel (в среде разработки нет
+    Windows/Excel/Rhino) - проверьте результат внимательно при первом
+    использовании."""
     xlPasteFormats = -4122
 
-    biz_wb = None
+    sheet_tab_name = u"{0}-Спецификация".format(code)
+    if len(sheet_tab_name) > 31:
+        report.append(u"ОШИБКА: имя листа '{0}' длиннее 31 символа (ограничение Excel) - "
+                       u"сократите код товара".format(sheet_tab_name))
+        return False
+
+    daily_wb = None
     try:
         for i in range(1, excel.Workbooks.Count + 1):
             candidate = excel.Workbooks(i)
             try:
-                already_open = os.path.normcase(os.path.abspath(candidate.FullName)) == os.path.normcase(os.path.abspath(business_path))
+                same = os.path.normcase(os.path.abspath(candidate.FullName)) == os.path.normcase(os.path.abspath(daily_path))
             except Exception:
-                already_open = False
-            if already_open:
-                biz_wb = candidate
-                report.append(u"  (бизнес-файл уже был открыт в Excel - использую эту же книгу)")
+                same = False
+            if same:
+                daily_wb = candidate
+                report.append(u"  (дневной расчёт уже был открыт в Excel - использую эту же книгу)")
                 break
-        if biz_wb is None:
-            biz_wb = excel.Workbooks.Open(business_path)
+        if daily_wb is None:
+            daily_wb = excel.Workbooks.Open(daily_path)
     except Exception as ex:
-        report.append(u"ОШИБКА: не удалось открыть бизнес-файл '{0}': {1}".format(business_path, ex))
+        report.append(u"ОШИБКА: не удалось открыть '{0}': {1}".format(daily_path, ex))
         return False
 
     try:
+        for i in range(1, daily_wb.Worksheets.Count + 1):
+            if daily_wb.Worksheets(i).Name == sheet_tab_name:
+                report.append(
+                    u"ОШИБКА: лист '{0}' уже есть в дневном расчёте - похоже, эта модель уже "
+                    u"переносилась сегодня. Если нужно перенести заново - удалите старый лист и "
+                    u"соответствующую строку в {1} вручную, либо смените код товара.".format(
+                        sheet_tab_name, BUSINESS_TABLE_NAME))
+                return False
+
+        spec_sheet_src = spec_wb.Worksheets(u"Спецификация")
+        spec_sheet_src.Copy(After=daily_wb.Worksheets(daily_wb.Worksheets.Count))
+        copied_sheet = daily_wb.Worksheets(daily_wb.Worksheets.Count)
+        copied_sheet.Name = sheet_tab_name
+
         biz_ws = None
-        for i in range(1, biz_wb.Worksheets.Count + 1):
-            candidate = biz_wb.Worksheets(i)
-            if candidate.Name == BUSINESS_SHEET_NAME:
-                biz_ws = candidate
+        for i in range(1, daily_wb.Worksheets.Count + 1):
+            if daily_wb.Worksheets(i).Name == BUSINESS_SHEET_NAME:
+                biz_ws = daily_wb.Worksheets(i)
                 break
         if biz_ws is None:
-            report.append(u"ОШИБКА: в файле '{0}' нет листа '{1}' - перенос отменён".format(
-                business_path, BUSINESS_SHEET_NAME))
+            report.append(u"ОШИБКА: в дневном расчёте нет листа '{0}'".format(BUSINESS_SHEET_NAME))
             return False
 
         try:
@@ -991,75 +1205,140 @@ def merge_into_business_workbook(excel, business_path, product_name, qty, dims, 
         except Exception:
             tbl = None
         if tbl is None:
-            report.append(u"ОШИБКА: на листе '{0}' нет таблицы '{1}' - перенос отменён".format(
-                BUSINESS_SHEET_NAME, BUSINESS_TABLE_NAME))
+            report.append(u"ОШИБКА: на листе '{0}' нет таблицы '{1}'".format(BUSINESS_SHEET_NAME, BUSINESS_TABLE_NAME))
             return False
 
-        header_row = tbl.HeaderRowRange.Row
-        first_col = tbl.Range.Column
-        last_col = first_col + tbl.Range.Columns.Count - 1
-        has_totals = bool(tbl.ShowTotals)
+        new_row, template_row = _insert_table_row_before_totals(biz_ws, tbl)
 
-        if has_totals:
-            totals_row = tbl.TotalsRowRange.Row
-            data_last_row = totals_row - 1
-        else:
-            totals_row = None
-            data_last_row = tbl.Range.Row + tbl.Range.Rows.Count - 1
-
-        template_row = data_last_row  # последняя настоящая строка товара - образец формул/стиля
-
-        if has_totals:
-            # НАСТОЯЩАЯ вставка строки в Excel - в отличие от openpyxl-версии,
-            # здесь сам Excel сдвигает и поправляет формулы ВЕЗДЕ в книге,
-            # которые ссылались на сдвинутые строки (Монтаж/Доставка/Итоговая
-            # сумма под таблицей и т.п.), а не только в заранее известном
-            # блоке ячеек.
-            biz_ws.Rows(totals_row).Insert(xlShiftDown)
-            new_row = totals_row
-            new_totals_row = totals_row + 1
-            new_table_range = biz_ws.Range(biz_ws.Cells(header_row, first_col), biz_ws.Cells(new_totals_row, last_col))
-            tbl.Resize(new_table_range)
-        else:
-            new_row = data_last_row + 1
-            new_table_range = biz_ws.Range(biz_ws.Cells(header_row, first_col), biz_ws.Cells(new_row, last_col))
-            tbl.Resize(new_table_range)
-
-        # Оформление (заливка/границы/числовой формат) новой строки - копируем
-        # со строки-образца целиком, формулы допишем поверх ниже.
         biz_ws.Rows(template_row).Copy()
         biz_ws.Rows(new_row).PasteSpecial(Paste=xlPasteFormats)
         excel.CutCopyMode = False
 
-        biz_ws.Cells(new_row, first_col).Value2 = product_name
+        first_col = tbl.Range.Column
+        last_col = first_col + tbl.Range.Columns.Count - 1
+
+        biz_ws.Cells(new_row, first_col).Value2 = u"{0}-{1}".format(code, title)
         biz_ws.Cells(new_row, first_col + 1).Value2 = qty
         if dims:
             biz_ws.Cells(new_row, first_col + 2).Value2 = dims
 
-        filled_cols = set([first_col, first_col + 1, first_col + 2])
+        header_texts = []
+        for c in range(first_col, last_col + 1):
+            v = biz_ws.Cells(BUSINESS_MATERIAL_LABEL_ROW, c).Value2
+            if isinstance(v, _TEXT_TYPES):
+                header_texts.append((c, v.strip()))
 
-        for material_name, qty_value in values.items():
+        filled_cols = set([first_col, first_col + 1, first_col + 2])
+        sheet_ref_prefix = u"'{0}'!".format(sheet_tab_name)
+
+        def link_exact(material_name, cell_ref, unit, note):
             col = None
-            for c in range(first_col, last_col + 1):
-                v = biz_ws.Cells(BUSINESS_MATERIAL_LABEL_ROW, c).Value2
-                if isinstance(v, _TEXT_TYPES) and v.strip() == material_name:
+            for c, txt in header_texts:
+                if txt == material_name:
                     col = c
                     break
+            _ensure_summary_material(daily_wb, material_name, unit, report)
             if col is None:
-                report.append(u"  ВНИМАНИЕ: материал '{0}' не найден в строке {1} таблицы - "
-                               u"значение {2:.2f} НЕ записано, впишите вручную".format(
-                                   material_name, BUSINESS_MATERIAL_LABEL_ROW, qty_value))
-                continue
-            biz_ws.Cells(new_row, col).Value2 = round(qty_value, 3)
+                report.append(u"  - пропущено: '{0}' - в {1} нет такой колонки, впишите вручную "
+                               u"({2})".format(material_name, BUSINESS_TABLE_NAME, note))
+                return
+            biz_ws.Cells(new_row, col).Formula = u"={0}{1}".format(sheet_ref_prefix, cell_ref)
             filled_cols.add(col)
+            report.append(u"  + '{0}' -> {1}{2} ({3})".format(material_name, sheet_ref_prefix, cell_ref, note))
 
-        # Дописываем формулы построчного "движка" таблицы из template_row -
-        # структурные ссылки копируются как есть (сами адресуются на свою
-        # строку), редкие "голые" ссылки на ту же строку (например BH15) -
-        # сдвигаются adjust_bare_row_refs. Формулы БЕЗ структурной ссылки на
-        # таблицу (например себестоимость доп.работ - своя цифра у каждого
-        # товара) НЕ копируются - помечаются как "впишите вручную", как и в
-        # openpyxl-версии.
+        # --- Металл СТ3 (главный блок) ---
+        main_info = category_row_info.get(u"main")
+        if main_info is not None:
+            if main_l_thickness_rows:
+                link_exact(u"Металл СТ3", u"L{0}".format(main_info[u"itogo10"]), u"кг",
+                           u"главный блок, объединённый вес профилей+листов ИТОГО+10%")
+            else:
+                link_exact(u"Металл СТ3", u"C{0}".format(main_info[u"itogo10"]), u"кг",
+                           u"главный блок, вес ИТОГО+10%")
+
+        # --- Бетон ---
+        beton_info = category_row_info.get(u"beton")
+        if beton_info is not None and u"beton" in CATEGORY_LINK_MAP:
+            mat_name, col_letter = CATEGORY_LINK_MAP[u"beton"]
+            link_exact(mat_name, u"{0}{1}".format(col_letter, beton_info[u"itogo10"]), u"кг",
+                       u"бетон, вес ИТОГО+10%")
+
+        # --- АКП / поликарбонат - только если в блоке ОДНА толщина ---
+        for cat, prefix in ((u"akp", u"АКП"), (u"mp", u"Поликарбонат монолитный")):
+            info = category_row_info.get(cat)
+            rows = sheet_thickness_rows.get(cat) or []
+            if info is None or not rows:
+                continue
+            thicknesses = sorted(set(t for _, t in rows if t is not None))
+            if len(thicknesses) != 1:
+                report.append(u"  - пропущено: в блоке '{0}' смешаны разные толщины ({1}) - "
+                               u"автоматически не разделить, впишите вручную".format(
+                                   cat, u", ".join(u"{0}".format(t) for t in thicknesses) or u"?"))
+                continue
+            thickness = thicknesses[0]
+            col = find_column_by_prefix_and_thickness(header_texts, prefix, thickness)
+            material_name = None
+            for c, txt in header_texts:
+                if c == col:
+                    material_name = txt
+                    break
+            canon_name = material_name or sheet_material_name(cat, thickness)
+            _ensure_summary_material(daily_wb, canon_name, u"м2", report)
+            if col is None:
+                report.append(u"  - пропущено: '{0}' - в {1} нет колонки под эту толщину, впишите "
+                               u"вручную".format(canon_name, BUSINESS_TABLE_NAME))
+                continue
+            biz_ws.Cells(new_row, col).Formula = u"={0}J{1}".format(sheet_ref_prefix, info[u"itogo10"])
+            filled_cols.add(col)
+            report.append(u"  + '{0}' -> {1}J{2} ({3}, площадь листов ИТОГО+10%)".format(
+                material_name, sheet_ref_prefix, info[u"itogo10"], cat))
+
+        # --- Лазерная резка по толщине листа - ссылка на резку КОНКРЕТНЫХ
+        # строк этой толщины (не на сумму всего блока - у каждой толщины
+        # свой набор строк). Обычно на толщину приходится одна строка
+        # (=прямая ссылка), но если в модели несколько слоёв одной толщины
+        # (несколько строк "Л N") - складываем их резку через SUM с
+        # перечислением конкретных ячеек, а не берём только первую.
+        rows_by_thickness = {}
+        for row_num, thickness in main_l_thickness_rows:
+            if thickness is None:
+                continue
+            rows_by_thickness.setdefault(thickness, []).append(row_num)
+        for thickness in sorted(rows_by_thickness):
+            row_nums = rows_by_thickness[thickness]
+            laser_name = laser_cut_material_name(thickness)
+            note = u"резка листа {0}мм, {1} стро{2}".format(
+                thickness, len(row_nums), u"ка" if len(row_nums) == 1 else u"ки")
+            if len(row_nums) == 1:
+                formula = u"={0}F{1}".format(sheet_ref_prefix, row_nums[0])
+            else:
+                formula = u"=SUM({0})".format(
+                    u",".join(u"{0}F{1}".format(sheet_ref_prefix, r) for r in row_nums))
+
+            col = None
+            for c, txt in header_texts:
+                if txt == laser_name:
+                    col = c
+                    break
+            _ensure_summary_material(daily_wb, laser_name, u"м/пог", report)
+            if col is None:
+                report.append(u"  - пропущено: '{0}' - в {1} нет такой колонки, впишите вручную "
+                               u"({2})".format(laser_name, BUSINESS_TABLE_NAME, note))
+                continue
+            biz_ws.Cells(new_row, col).Formula = formula
+            filled_cols.add(col)
+            report.append(u"  + '{0}' -> {1} ({2})".format(laser_name, formula, note))
+
+        # --- Отчёт по тому, что НЕ переносится ---
+        for (tag, is_stainless), entry in summary_by_key.items():
+            if is_stainless and tag in ("t", "u", "p", "rod", "l"):
+                w = entry.get(u"weight_kg", 0.0)
+                report.append(u"  - НЕ перенесено: нержавейка тег='{0}' вес={1:.2f} кг - в {2} нет "
+                               u"колонки 'Металл нерж.', впишите вручную".format(tag, w, BUSINESS_TABLE_NAME))
+            elif tag == u"unknown" and entry.get(u"layers"):
+                report.append(u"  - НЕ перенесено (блок 'Нераспознано', нет способа сопоставить "
+                               u"автоматически): {0}".format(u", ".join(entry[u"layers"])))
+
         scan_bound = last_col + 20
         template_last_col = first_col + 2
         for c in range(first_col, scan_bound + 1):
@@ -1086,15 +1365,16 @@ def merge_into_business_workbook(excel, business_path, product_name, qty, dims, 
                 manual_input_cols.append(header_text if header_text else _excel_col_letter(col))
 
         if manual_input_cols:
-            report.append(u"  (!) требуют ручного заполнения для '{0}': {1}".format(
-                product_name, u"; ".join(u"{0}".format(h) for h in manual_input_cols)))
+            report.append(u"  (!) требуют ручного заполнения для '{0}-{1}': {2}".format(
+                code, title, u"; ".join(u"{0}".format(h) for h in manual_input_cols)))
 
-        report.append(u"  -> записано строкой {0} в таблицу {1} (книга ОТКРЫТА, но НЕ сохранена - "
-                       u"проверьте новую строку в Excel и сохраните вручную, Ctrl+S)".format(new_row, BUSINESS_TABLE_NAME))
+        report.append(u"  -> лист '{0}' встроен, строка {1} записана в {2} (книга ОТКРЫТА, но НЕ "
+                       u"сохранена - проверьте и сохраните вручную, Ctrl+S)".format(
+                           sheet_tab_name, new_row, BUSINESS_TABLE_NAME))
         return True
 
     except Exception as ex:
-        report.append(u"ОШИБКА при переносе в бизнес-таблицу: {0}".format(ex))
+        report.append(u"ОШИБКА при переносе в дневной расчёт: {0}".format(ex))
         return False
 
 
@@ -1410,6 +1690,18 @@ def main():
         "proflist": 6, "l": 7, "b": 8, "bolt": 9, "washer": 10, "nut": 11,
     }
 
+    # Сведения о позициях блоков в готовом листе - нужны ТОЛЬКО для переноса
+    # в дневной расчёт (merge_into_daily_workbook): там материалы в
+    # БазаДанных3 становятся формулами-ссылками на конкретные ячейки этого
+    # же листа ("=<этот лист>!L14" и т.п.), а не готовыми числами - поэтому
+    # нужно знать точные номера строк ИТОГО/ИТОГО+10% каждого блока уже
+    # ПОСЛЕ того, как лист построен (заранее их не предсказать - позиции
+    # зависят от количества позиций в каждой категории у конкретной модели).
+    category_row_info = {}  # cat -> {"start","end","itogo","itogo10"}
+    main_first_l_row = None  # первая строка тега "l" в блоке "main" (граница для L-формулы)
+    main_l_thickness_rows = []  # [(row, thickness_mm), ...] - для резки по толщине
+    sheet_thickness_rows = {u"akp": [], u"mp": []}  # cat -> [(row, thickness_mm), ...]
+
     row_idx = 2
     item_no = 1
     first_block_written = False
@@ -1427,6 +1719,18 @@ def main():
         block_start_row = row_idx
         block_end_row, item_no = write_block_rows(block_start_row, item_no, block_rows, fill, stripe_fill)
         row_idx = block_end_row + 1
+
+        for i, row_tuple in enumerate(block_rows):
+            r_num = block_start_row + i
+            r_tag = row_tuple[10]
+            if cat == u"main" and r_tag == u"l":
+                if main_first_l_row is None:
+                    main_first_l_row = r_num
+                dims = parse_dims(row_tuple[0])
+                main_l_thickness_rows.append((r_num, dims[0] if dims else None))
+            elif cat in sheet_thickness_rows and r_tag == cat:
+                dims = parse_dims(row_tuple[0])
+                sheet_thickness_rows[cat].append((r_num, dims[0] if dims else None))
 
         sheet.Cells(row_idx, 2).Value2 = u"ИТОГО"
         sheet.Cells(row_idx, 2).Font.Bold = True
@@ -1452,6 +1756,40 @@ def main():
             except Exception:
                 pass
         sheet.Range("A{0}:K{0}".format(row_idx)).Interior.Color = TOTAL_PLUS10_ROW_FILL
+
+        if cat == u"main" and main_first_l_row is not None:
+            # Доп. колонка L (без заголовка - только в строках ИТОГО/ИТОГО+10%
+            # этого блока) - объединённый вес металла ОДНИМ числом для
+            # переноса в дневной расчёт как "Металл СТ3": вес профилей/
+            # двутавра/швеллера/профлиста по факту (колонка C) + вес
+            # ЛИСТОВОГО металла (тег "Л") - но для листов берём РЕАЛЬНЫЙ
+            # закупаемый вес по раскрою (колонка K "Листы, кг", с учётом
+            # отходов), А НЕ вес самой детали (C) - если раскрой уже
+            # выполнялся в unroll_nest.py (K>0 для этой строки). Если
+            # раскрой ещё не выполнялся (K=0) - fallback на C для ЭТОЙ
+            # ЖЕ строки, чтобы вес листа не терялся вовсе, просто он
+            # тогда занижен (вес детали без отходов) - подсказка, что
+            # стоит сначала прогнать раскрой. Реализовано через SUMIFS,
+            # а не через простое разбиение диапазона, именно чтобы не
+            # терять C для ещё не раскроенных листов.
+            non_sheet_part = u"SUM(C{0}:C{1})".format(block_start_row, main_first_l_row - 1) \
+                if main_first_l_row > block_start_row else u""
+            sheet_part = (
+                u"SUMIFS(C{0}:C{1},K{0}:K{1},0)+SUMIFS(K{0}:K{1},K{0}:K{1},\">0\")"
+            ).format(main_first_l_row, block_end_row)
+            metal_formula = u"=" + u"+".join(p for p in (non_sheet_part, sheet_part) if p)
+            sheet.Cells(itogo_row, 12).Formula = metal_formula
+            sheet.Cells(itogo_row + 1, 12).Formula = "=L{0}*1.1".format(itogo_row)
+            try:
+                sheet.Cells(itogo_row, 12).NumberFormat = "0.00"
+                sheet.Cells(itogo_row + 1, 12).NumberFormat = "0.00"
+            except Exception:
+                pass
+
+        category_row_info[cat] = {
+            u"start": block_start_row, u"end": block_end_row,
+            u"itogo": itogo_row, u"itogo10": itogo_row + 1,
+        }
 
         block_range = sheet.Range("A{0}:K{1}".format(block_start_row, row_idx))
         block_range.Borders.LineStyle = 1
@@ -1485,35 +1823,53 @@ def main():
     else:
         print(u"Готово. Файл создан в Excel (сохраните вручную - путь не был указан).")
 
-    # ---- Перенос итогов этой модели в бизнес-таблицу (опционально) ----
+    # ---- Перенос в сегодняшний расчёт (опционально) ----
     # Спецификация выше уже создана и сохранена в любом случае - это НЕ
     # заменяет обычный экспорт, а дополнительный шаг поверх него.
     answer = rs.MessageBox(
-        u"Перенести данные этой спецификации новой строкой в бизнес-таблицу "
-        u"({0}, лист «{1}»)?".format(BUSINESS_TABLE_NAME, BUSINESS_SHEET_NAME),
-        4, u"Перенос в бизнес-таблицу")
+        u"Перенести эту спецификацию в сегодняшний расчёт (копия шаблона, "
+        u"таблица {0} на листе «{1}»)?".format(BUSINESS_TABLE_NAME, BUSINESS_SHEET_NAME),
+        4, u"Перенос в дневной расчёт")
     if answer != 6:  # rs.MessageBox: 1 OK, 2 Cancel, 3 Abort, 4 Retry, 5 Ignore, 6 Yes, 7 No
-        print(u"Перенос в бизнес-таблицу пропущен.")
+        print(u"Перенос в дневной расчёт пропущен.")
         return
 
-    business_path = rs.OpenFileName(u"Выберите существующий бизнес-файл", "Excel Files (*.xlsx)|*.xlsx||")
-    if not business_path:
-        print(u"Перенос в бизнес-таблицу отменён - файл не выбран.")
-        return
-    if not os.path.isfile(business_path):
-        print(u"ОШИБКА: файл '{0}' не найден на диске - перенос отменён. Нужен ПУТЬ К УЖЕ "
-              u"СУЩЕСТВУЮЩЕМУ бизнес-файлу с готовой таблицей '{1}' (например '_______12.08.xlsx') - "
-              u"этот скрипт не умеет создавать такую таблицу с нуля, проверьте, что выбрали "
-              u"правильный существующий файл, а не ввели имя нового.".format(business_path, BUSINESS_TABLE_NAME))
+    work_folder = rs.BrowseForFolder(None, u"Папка с шаблоном и дневными расчётами")
+    if not work_folder:
+        print(u"Перенос в дневной расчёт отменён - папка не выбрана.")
         return
 
-    default_name = os.path.splitext(os.path.basename(save_path))[0] if save_path else u"Товар"
-    product_name = rs.GetString(u"Название товара для бизнес-таблицы", default_name)
-    if product_name is None:
-        print(u"Перенос в бизнес-таблицу отменён.")
+    try:
+        daily_path, created_new = resolve_daily_workbook_path(work_folder)
+    except Exception as ex:
+        print(u"ОШИБКА: {0}".format(ex))
         return
-    if not product_name.strip():
-        product_name = default_name
+
+    if created_new:
+        print(u"Сегодняшнего расчёта ещё не было - создана копия шаблона: {0}".format(daily_path))
+    else:
+        print(u"Найден сегодняшний расчёт, добавляю в него: {0}".format(daily_path))
+        try:
+            backup_path = _make_backup_copy(daily_path)
+            print(u"Резервная копия на случай ошибки: {0}".format(backup_path))
+        except Exception as ex:
+            print(u"ВНИМАНИЕ: не удалось сделать резервную копию дневного расчёта ({0}) - "
+                  u"перенос ОТМЕНЁН. Возможные причины: нет прав на запись в эту папку, не "
+                  u"хватает места на диске, или файл сейчас занят другой программой.".format(ex))
+            return
+
+    code = rs.GetString(u"Код товара (для имени листа, например 'ВПСД-1.1')", u"")
+    if code is None or not code.strip():
+        print(u"Перенос в дневной расчёт отменён - код товара не указан.")
+        return
+    code = code.strip()
+
+    default_title = os.path.splitext(os.path.basename(save_path))[0] if save_path else u"Товар"
+    title = rs.GetString(u"Название товара", default_title)
+    if title is None:
+        print(u"Перенос в дневной расчёт отменён.")
+        return
+    title = title.strip() or default_title
 
     qty = rs.GetInteger(u"Количество изделий", 1, 1)
     if qty is None:
@@ -1524,22 +1880,13 @@ def main():
         dims = u""
 
     merge_report = []
-    values = business_build_row_values({u"materials": list(summary_by_key.values())}, merge_report)
-
-    try:
-        backup_path = _make_backup_copy(business_path)
-        print(u"Резервная копия бизнес-файла создана на случай ошибки: {0}".format(backup_path))
-    except Exception as ex:
-        print(u"ВНИМАНИЕ: не удалось сделать резервную копию бизнес-файла ({0}) - перенос ОТМЕНЁН. "
-              u"Возможные причины: нет прав на запись в эту папку, не хватает места на диске, "
-              u"или файл сейчас занят другой программой.".format(ex))
-        return
-
-    ok = merge_into_business_workbook(excel, business_path, product_name, qty, dims, values, merge_report)
+    ok = merge_into_daily_workbook(
+        excel, daily_path, wb, code, title, qty, dims,
+        category_row_info, main_l_thickness_rows, sheet_thickness_rows,
+        summary_by_key, merge_report)
     print(u"\n".join(merge_report))
     if not ok:
-        print(u"Перенос в бизнес-таблицу НЕ выполнен (см. ошибку выше). "
-              u"Исходный бизнес-файл не тронут, резервная копия не понадобится.")
+        print(u"Перенос в дневной расчёт НЕ выполнен (см. ошибку выше).")
 
 
 if __name__ == "__main__":

@@ -153,3 +153,109 @@ def build_row_values(summary, report):
                            tag, w, a, layers_txt))
 
     return values
+
+
+# ============================================================================
+# ВТОРОЙ механизм переноса - "живые ссылки" (используется export_to_excel.py
+# ::merge_into_daily_workbook(), НЕ используется merge_specs_to_business.py).
+#
+# В отличие от build_row_values() выше (которая даёт ГОТОВОЕ ЧИСЛО, посчитанное
+# в момент переноса), здесь материал в БазаДанных3 становится ФОРМУЛОЙ,
+# ссылающейся на конкретную ячейку встроенного листа спецификации
+# ("<Код товара>-Спецификация") - правишь строку в спецификации, пересчитывается
+# и бизнес-таблица, без повторного переноса. Источник - лист "Спецификация",
+# который пишет export_to_excel.py::main(): 11 стандартных колонок (см.
+# SPEC_COL) плюс ОДНА дополнительная колонка L (SPEC_METAL_HELPER_COL) в
+# строках ИТОГО/ИТОГО+10% блока "main" - см. её докстринг в export_to_excel.py
+# рядом с местом, где она пишется.
+# ============================================================================
+
+SUMMARY_SHEET_NAME = u"сводная материалов"
+SUMMARY_TABLE_NAME = u"Таблица54"
+SUMMARY_NAME_COL = 2   # B - наименование материала (по нему ищет INDEX/MATCH в "Расчетный")
+SUMMARY_UNIT_COL = 3   # C - единица измерения
+SUMMARY_PRICE_COL = 4  # D - цена за единицу (то, что нужно вписать вручную)
+MISSING_PRICE_FILL_RGB = (255, 255, 153)  # бледно-жёлтый - "внимание, впишите цену"
+
+# Стандартные колонки листа "Спецификация" (единственный источник порядка
+# колонок - см. `headers` в export_to_excel.py::main()).
+SPEC_COL = {
+    "no": "A", "name": "B", "weight": "C", "area": "D", "length": "E",
+    "laser": "F", "volume": "G", "qty": "H", "sheet_count": "I",
+    "sheet_area": "J", "sheet_weight": "K",
+}
+SPEC_METAL_HELPER_COL = "L"
+
+# Категория (см. CATEGORY_ORDER в export_to_excel.py) -> (материал в БазаДанных3
+# - ТОЧНО как в MATERIAL_LABEL_ROW, колонка-источник в листе "Спецификация").
+# Значение берётся из строки ИТОГО+10% этой категории. akp/mp сюда не входят -
+# для них название материала зависит от толщины конкретной модели, собирается
+# динамически (см. sheet_material_name).
+CATEGORY_LINK_MAP = {
+    "beton": (u"ВБЛ (архитектурный бетон)", SPEC_COL["weight"]),
+}
+SHEET_CATEGORY_PREFIX = {
+    "akp": u"АКП",
+    "mp": u"Поликарбонат монолитный",
+}
+
+
+def _format_ru_number(x):
+    """3.0 -> '3', 2.5 -> '2,5' - десятичная запятая, без лишних нулей у целых."""
+    x = round(float(x), 1)
+    if x == int(x):
+        return str(int(x))
+    return u"{0:.1f}".format(x).replace(".", u",")
+
+
+def _format_ru_decimal1(x):
+    """3.0 -> '3,0', 2.5 -> '2,5' - ВСЕГДА один знак после запятой (даже для
+    целых) - именно так называются колонки лазерной резки ('2,0 мм',
+    '3,0 мм'), в отличие от sheet_material_name (там у целых толщины без
+    десятых - 'АКП 3 мм.')."""
+    return u"{0:.1f}".format(round(float(x), 1)).replace(".", u",")
+
+
+def sheet_material_name(tag, thickness_mm):
+    """Каноничное название материала для akp/mp - используется, когда нужно
+    ДОБАВИТЬ материал в 'сводная материалов' (там своей колонки под каждую
+    толщину ещё может не быть, поэтому берём свой единый формат). Для ПОИСКА
+    уже существующей колонки в БазаДанных3 это имя НЕ подходит напрямую -
+    пунктуация после числа в реальном файле не единая ('АКП 3 мм.' с точкой,
+    но 'Поликарбонат монолитный 5 мм' без) - см. find_column_by_prefix_and_
+    thickness, которая ищет по префиксу+числу, а не по точной строке."""
+    prefix = SHEET_CATEGORY_PREFIX.get(tag)
+    if prefix is None or thickness_mm is None:
+        return None
+    return u"{0} {1} мм.".format(prefix, _format_ru_number(thickness_mm))
+
+
+def find_column_by_prefix_and_thickness(header_texts, prefix, thickness_mm, tolerance=0.05):
+    """header_texts - итерируемое (col_index, text) из строки MATERIAL_LABEL_ROW
+    листа 'Расчетный'. Ищет столбец, чей текст начинается с prefix И содержит
+    число, равное thickness_mm - независимо от пунктуации после числа
+    (точка/её отсутствие, 'мм'/'мм.') - так найдутся и 'АКП 3 мм.', и
+    'Поликарбонат монолитный 5 мм' одним и тем же способом. Возвращает
+    col_index или None."""
+    for col, text in header_texts:
+        if not text or not text.startswith(prefix):
+            continue
+        nums = re.findall(r"\d+[.,]?\d*", text[len(prefix):])
+        if not nums:
+            continue
+        try:
+            val = float(nums[0].replace(u",", u"."))
+        except ValueError:
+            continue
+        if abs(val - thickness_mm) < tolerance:
+            return col
+    return None
+
+
+def laser_cut_material_name(thickness_mm):
+    """'Лазерная резка <N>,0 мм' - ТОЧНО в формате существующих колонок/
+    строк 'сводная материалов' (запятая, БЕЗ точки на конце - в отличие от
+    sheet_material_name)."""
+    if thickness_mm is None:
+        return None
+    return u"Лазерная резка {0} мм".format(_format_ru_decimal1(thickness_mm))
