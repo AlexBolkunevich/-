@@ -47,6 +47,20 @@ Rhino 8 macro: экспорт спецификации по слоям в Excel.
   "Расчетный"). Если не удалось сохранить .xlsx (путь не указан) - сводка
   тоже не пишется, это не ошибка.
 
+  СРАЗУ ПОСЛЕ сохранения спецификации скрипт спрашивает (да/нет), перенести
+  ли эти же данные новой строкой в бизнес-таблицу - прямо здесь, через
+  COM-автоматизацию того же Excel, без отдельного запуска merge_specs_to_
+  business.py и без Python-пакетов (openpyxl и т.п. внутри Rhino всё равно
+  недоступны). Ответ "нет" (или Esc) - ничего, кроме уже сохранённой
+  спецификации, не происходит, как раньше. Ответ "да" - спрашивает путь к
+  УЖЕ СУЩЕСТВУЮЩЕМУ бизнес-файлу (каждый раз заново, ничего не запоминается
+  между запусками), делает его резервную копию рядом (на случай ошибки) и
+  редактирует книгу ПРЯМО В НЕЙ, но НЕ сохраняет сама - оставляет открытой,
+  проверьте новую строку и сохраните вручную (Ctrl+S). Правила переноса
+  (какой тег в какую колонку, что не переносится) - см. merge_into_business_
+  workbook() ниже и docstring business_material_map.py (общий для обоих
+  путей переноса - и этого, и merge_specs_to_business.py).
+
 КАК ЗАПУСТИТЬ:
   1. В Rhino 8 введите команду:  EditPythonScript
   2. File > Open... выберите этот файл, либо просто вставьте его содержимое.
@@ -113,6 +127,28 @@ import math
 import io
 import json
 import os
+import sys
+import shutil
+import datetime
+
+_this_dir = os.path.dirname(os.path.abspath(__file__))
+if _this_dir not in sys.path:
+    sys.path.insert(0, _this_dir)
+
+# Тот же приём, что и в unroll_nest.py при импорте ОТСЮДА - см. комментарий
+# там: Rhino кэширует импортированные модули в sys.modules на всю сессию,
+# сбрасываем кэш, чтобы при замене business_material_map.py на диске не
+# подхватывалась старая версия без перезапуска Rhino.
+if "business_material_map" in sys.modules:
+    del sys.modules["business_material_map"]
+
+from business_material_map import (
+    SHEET_NAME as BUSINESS_SHEET_NAME,
+    TABLE_NAME as BUSINESS_TABLE_NAME,
+    MATERIAL_LABEL_ROW as BUSINESS_MATERIAL_LABEL_ROW,
+    build_row_values as business_build_row_values,
+    adjust_bare_row_refs,
+)
 
 # ======================= НАСТРОЙКИ (правьте под себя) =======================
 
@@ -868,6 +904,200 @@ def get_scale_to_meters():
     return 1.0
 
 
+try:
+    _TEXT_TYPES = (str, unicode)  # noqa: F821 - Python 2 (IronPython) движок Rhino
+except NameError:
+    _TEXT_TYPES = (str,)  # Python 3
+
+
+def _excel_col_letter(col):
+    letters = u""
+    while col > 0:
+        col, rem = divmod(col - 1, 26)
+        letters = chr(65 + rem) + letters
+    return letters
+
+
+def _make_backup_copy(path):
+    """Резервная копия бизнес-файла РЯДОМ с ним, с меткой времени в имени -
+    чистая подстраховка перед правкой в самой книге через COM (см.
+    merge_into_business_workbook): книга правится НА МЕСТЕ, а не сохраняется
+    отдельным файлом (так решил пользователь), поэтому одноразовая копия
+    "на всякий случай" - единственная защита от испорченной книги."""
+    base, ext = os.path.splitext(path)
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup_path = u"{0}.backup_{1}{2}".format(base, stamp, ext)
+    shutil.copy2(path, backup_path)
+    return backup_path
+
+
+def merge_into_business_workbook(excel, business_path, product_name, qty, dims, values, report):
+    """Дописывает НОВУЮ СТРОКУ товара в таблицу BUSINESS_TABLE_NAME на листе
+    BUSINESS_SHEET_NAME файла business_path - через ТОТ ЖЕ запущенный Excel
+    (excel), которым export_to_excel.py уже пользуется для спецификации.
+    Правит книгу НА МЕСТЕ (открывает существующий файл и пишет прямо в него -
+    так решил пользователь), но НЕ сохраняет её сама - книга остаётся
+    открытой в Excel, чтобы человек проверил новую строку глазами и сохранил
+    сам (Ctrl+S). values - dict материал->число (см. business_material_map.
+    build_row_values). Возвращает True/False (успех), report - список строк
+    для печати в консоль Rhino (что перенесено/пропущено, и итоговый статус).
+
+    Логика идентична merge_specs_to_business.py (openpyxl-версия для запуска
+    вне Rhino) - см. его докстринг за подробным описанием тех же правил
+    (сопоставление тег->колонка, что не переносится и почему). Отличие
+    только в механике самой правки: там - библиотека openpyxl и ручной сдвиг
+    строки "Итого"/хвоста под таблицей регулярными выражениями по тексту
+    формул; здесь - НАСТОЯЩИЙ Excel через COM, поэтому physical Rows(...).
+    Insert() САМ пересчитывает и поправляет ВСЕ формулы во всей книге,
+    которые ссылались на сдвинутые строки (это делает Excel, не наш код) -
+    надёжнее, чем регулярка по тексту, но код НЕ протестирован живым Excel
+    (в среде разработки Windows/Excel/Rhino недоступны) - проверьте
+    результат внимательно при первом использовании."""
+    xlShiftDown = -4121
+    xlPasteFormats = -4122
+
+    biz_wb = None
+    try:
+        for i in range(1, excel.Workbooks.Count + 1):
+            candidate = excel.Workbooks(i)
+            try:
+                already_open = os.path.normcase(os.path.abspath(candidate.FullName)) == os.path.normcase(os.path.abspath(business_path))
+            except Exception:
+                already_open = False
+            if already_open:
+                biz_wb = candidate
+                report.append(u"  (бизнес-файл уже был открыт в Excel - использую эту же книгу)")
+                break
+        if biz_wb is None:
+            biz_wb = excel.Workbooks.Open(business_path)
+    except Exception as ex:
+        report.append(u"ОШИБКА: не удалось открыть бизнес-файл '{0}': {1}".format(business_path, ex))
+        return False
+
+    try:
+        biz_ws = None
+        for i in range(1, biz_wb.Worksheets.Count + 1):
+            candidate = biz_wb.Worksheets(i)
+            if candidate.Name == BUSINESS_SHEET_NAME:
+                biz_ws = candidate
+                break
+        if biz_ws is None:
+            report.append(u"ОШИБКА: в файле '{0}' нет листа '{1}' - перенос отменён".format(
+                business_path, BUSINESS_SHEET_NAME))
+            return False
+
+        try:
+            tbl = biz_ws.ListObjects(BUSINESS_TABLE_NAME)
+        except Exception:
+            tbl = None
+        if tbl is None:
+            report.append(u"ОШИБКА: на листе '{0}' нет таблицы '{1}' - перенос отменён".format(
+                BUSINESS_SHEET_NAME, BUSINESS_TABLE_NAME))
+            return False
+
+        header_row = tbl.HeaderRowRange.Row
+        first_col = tbl.Range.Column
+        last_col = first_col + tbl.Range.Columns.Count - 1
+        has_totals = bool(tbl.ShowTotals)
+
+        if has_totals:
+            totals_row = tbl.TotalsRowRange.Row
+            data_last_row = totals_row - 1
+        else:
+            totals_row = None
+            data_last_row = tbl.Range.Row + tbl.Range.Rows.Count - 1
+
+        template_row = data_last_row  # последняя настоящая строка товара - образец формул/стиля
+
+        if has_totals:
+            # НАСТОЯЩАЯ вставка строки в Excel - в отличие от openpyxl-версии,
+            # здесь сам Excel сдвигает и поправляет формулы ВЕЗДЕ в книге,
+            # которые ссылались на сдвинутые строки (Монтаж/Доставка/Итоговая
+            # сумма под таблицей и т.п.), а не только в заранее известном
+            # блоке ячеек.
+            biz_ws.Rows(totals_row).Insert(xlShiftDown)
+            new_row = totals_row
+            new_totals_row = totals_row + 1
+            new_table_range = biz_ws.Range(biz_ws.Cells(header_row, first_col), biz_ws.Cells(new_totals_row, last_col))
+            tbl.Resize(new_table_range)
+        else:
+            new_row = data_last_row + 1
+            new_table_range = biz_ws.Range(biz_ws.Cells(header_row, first_col), biz_ws.Cells(new_row, last_col))
+            tbl.Resize(new_table_range)
+
+        # Оформление (заливка/границы/числовой формат) новой строки - копируем
+        # со строки-образца целиком, формулы допишем поверх ниже.
+        biz_ws.Rows(template_row).Copy()
+        biz_ws.Rows(new_row).PasteSpecial(Paste=xlPasteFormats)
+        excel.CutCopyMode = False
+
+        biz_ws.Cells(new_row, first_col).Value2 = product_name
+        biz_ws.Cells(new_row, first_col + 1).Value2 = qty
+        if dims:
+            biz_ws.Cells(new_row, first_col + 2).Value2 = dims
+
+        filled_cols = set([first_col, first_col + 1, first_col + 2])
+
+        for material_name, qty_value in values.items():
+            col = None
+            for c in range(first_col, last_col + 1):
+                v = biz_ws.Cells(BUSINESS_MATERIAL_LABEL_ROW, c).Value2
+                if isinstance(v, _TEXT_TYPES) and v.strip() == material_name:
+                    col = c
+                    break
+            if col is None:
+                report.append(u"  ВНИМАНИЕ: материал '{0}' не найден в строке {1} таблицы - "
+                               u"значение {2:.2f} НЕ записано, впишите вручную".format(
+                                   material_name, BUSINESS_MATERIAL_LABEL_ROW, qty_value))
+                continue
+            biz_ws.Cells(new_row, col).Value2 = round(qty_value, 3)
+            filled_cols.add(col)
+
+        # Дописываем формулы построчного "движка" таблицы из template_row -
+        # структурные ссылки копируются как есть (сами адресуются на свою
+        # строку), редкие "голые" ссылки на ту же строку (например BH15) -
+        # сдвигаются adjust_bare_row_refs. Формулы БЕЗ структурной ссылки на
+        # таблицу (например себестоимость доп.работ - своя цифра у каждого
+        # товара) НЕ копируются - помечаются как "впишите вручную", как и в
+        # openpyxl-версии.
+        scan_bound = last_col + 20
+        template_last_col = first_col + 2
+        for c in range(first_col, scan_bound + 1):
+            v = biz_ws.Cells(template_row, c).Value2
+            if v not in (None, u""):
+                template_last_col = c
+
+        manual_input_cols = []
+        for col in range(first_col + 3, template_last_col + 1):
+            if col in filled_cols:
+                continue
+            template_formula = biz_ws.Cells(template_row, col).Formula
+            template_value = biz_ws.Cells(template_row, col).Value2
+
+            if isinstance(template_formula, _TEXT_TYPES) and template_formula.startswith(u"="):
+                if BUSINESS_TABLE_NAME + u"[" in template_formula:
+                    new_formula = adjust_bare_row_refs(template_formula, template_row, new_row)
+                    biz_ws.Cells(new_row, col).Formula = new_formula
+                else:
+                    header_text = biz_ws.Cells(BUSINESS_MATERIAL_LABEL_ROW, col).Value2
+                    manual_input_cols.append(header_text if header_text else _excel_col_letter(col))
+            elif template_value not in (None, u"") and col <= last_col:
+                header_text = biz_ws.Cells(BUSINESS_MATERIAL_LABEL_ROW, col).Value2
+                manual_input_cols.append(header_text if header_text else _excel_col_letter(col))
+
+        if manual_input_cols:
+            report.append(u"  (!) требуют ручного заполнения для '{0}': {1}".format(
+                product_name, u"; ".join(u"{0}".format(h) for h in manual_input_cols)))
+
+        report.append(u"  -> записано строкой {0} в таблицу {1} (книга ОТКРЫТА, но НЕ сохранена - "
+                       u"проверьте новую строку в Excel и сохраните вручную, Ctrl+S)".format(new_row, BUSINESS_TABLE_NAME))
+        return True
+
+    except Exception as ex:
+        report.append(u"ОШИБКА при переносе в бизнес-таблицу: {0}".format(ex))
+        return False
+
+
 def main():
     scale_len = get_scale_to_meters()
     print(u"Единицы модели -> метры: коэффициент {0}".format(scale_len))
@@ -1254,6 +1484,55 @@ def main():
         print(u"Готово. Файл сохранён: {0}".format(save_path))
     else:
         print(u"Готово. Файл создан в Excel (сохраните вручную - путь не был указан).")
+
+    # ---- Перенос итогов этой модели в бизнес-таблицу (опционально) ----
+    # Спецификация выше уже создана и сохранена в любом случае - это НЕ
+    # заменяет обычный экспорт, а дополнительный шаг поверх него.
+    answer = rs.MessageBox(
+        u"Перенести данные этой спецификации новой строкой в бизнес-таблицу "
+        u"({0}, лист «{1}»)?".format(BUSINESS_TABLE_NAME, BUSINESS_SHEET_NAME),
+        4, u"Перенос в бизнес-таблицу")
+    if answer != 6:  # rs.MessageBox: 1 OK, 2 Cancel, 3 Abort, 4 Retry, 5 Ignore, 6 Yes, 7 No
+        print(u"Перенос в бизнес-таблицу пропущен.")
+        return
+
+    business_path = rs.OpenFileName(u"Выберите существующий бизнес-файл", "Excel Files (*.xlsx)|*.xlsx||")
+    if not business_path:
+        print(u"Перенос в бизнес-таблицу отменён - файл не выбран.")
+        return
+
+    default_name = os.path.splitext(os.path.basename(save_path))[0] if save_path else u"Товар"
+    product_name = rs.GetString(u"Название товара для бизнес-таблицы", default_name)
+    if product_name is None:
+        print(u"Перенос в бизнес-таблицу отменён.")
+        return
+    if not product_name.strip():
+        product_name = default_name
+
+    qty = rs.GetInteger(u"Количество изделий", 1, 1)
+    if qty is None:
+        qty = 1
+
+    dims = rs.GetString(u"Габариты ДхШхВ (можно оставить пустым)", u"")
+    if dims is None:
+        dims = u""
+
+    merge_report = []
+    values = business_build_row_values({u"materials": list(summary_by_key.values())}, merge_report)
+
+    try:
+        backup_path = _make_backup_copy(business_path)
+        print(u"Резервная копия бизнес-файла создана на случай ошибки: {0}".format(backup_path))
+    except Exception as ex:
+        print(u"ВНИМАНИЕ: не удалось сделать резервную копию бизнес-файла ({0}) - "
+              u"перенос ОТМЕНЁН, проверьте права доступа к папке".format(ex))
+        return
+
+    ok = merge_into_business_workbook(excel, business_path, product_name, qty, dims, values, merge_report)
+    print(u"\n".join(merge_report))
+    if not ok:
+        print(u"Перенос в бизнес-таблицу НЕ выполнен (см. ошибку выше). "
+              u"Исходный бизнес-файл не тронут, резервная копия не понадобится.")
 
 
 if __name__ == "__main__":

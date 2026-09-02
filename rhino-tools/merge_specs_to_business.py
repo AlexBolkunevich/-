@@ -91,48 +91,13 @@ except ImportError:
     sys.stderr.write("Нужен пакет openpyxl: pip install openpyxl\n")
     raise
 
-SHEET_NAME = u"Расчетный"
-TABLE_NAME = u"БазаДанных3"
-HEADER_ROW = 4  # строка с человекочитаемыми названиями материалов
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from business_material_map import (  # noqa: E402
+    SHEET_NAME, TABLE_NAME, MATERIAL_LABEL_ROW, MATERIAL_MAP, SHEET_MATERIAL_MAP,
+    build_row_values, adjust_bare_row_refs,
+)
 
-# tag -> (единица измерения из .summary.json, которую использовать,
-#         название материала, ТОЧНО как в строке 4 листа "Расчетный")
-# is_stainless=True для t/u/p/rod/l НЕ попадает сюда - обрабатывается отдельно
-# (в таблице нет колонки "Металл нерж.").
-NON_SHEET_METAL_TAGS = ("t", "u", "p", "rod", "dt", "channel")
-
-MATERIAL_MAP = {
-    # тег -> (материал в строке 4, поле-источник для НЕ листовых тегов)
-    "t": (u"Металл СТ3", "weight_kg"),
-    "u": (u"Металл СТ3", "weight_kg"),
-    "p": (u"Металл СТ3", "weight_kg"),
-    "rod": (u"Металл СТ3", "weight_kg"),
-    "dt": (u"Металл СТ3", "weight_kg"),
-    "channel": (u"Металл СТ3", "weight_kg"),
-    "b": (u"ВБЛ (архитектурный бетон)", "weight_kg"),
-}
-# Листовые теги (l/akp/mp) обрабатываются отдельно - для них действует
-# правило "sheet_count>0 -> листы из раскроя, иначе -> деталь как есть"
-SHEET_MATERIAL_MAP = {
-    "l": u"Металл СТ3",
-    "akp": u"АКП 3 мм.",
-    "mp": u"Поликарбонат монолитный 5 мм",
-}
-
-# Для отчёта о несоответствии толщины (в имени слоя) и толщины, зашитой
-# в название колонки таблицы (например слой "АКП 4" попадёт в колонку
-# "АКП 3 мм." - материал верный, толщина в справочнике отличается).
-def _first_layer_thickness_mm(layers):
-    for name in layers:
-        nums = re.findall(r"\d+[.,]?\d*", name)
-        if nums:
-            return float(nums[0].replace(",", "."))
-    return None
-
-
-def _column_thickness_mm(material_name):
-    nums = re.findall(r"\d+[.,]?\d*", material_name)
-    return float(nums[-1].replace(",", ".")) if nums else None
+HEADER_ROW = MATERIAL_LABEL_ROW  # имя оставлено для совместимости с остальным файлом
 
 
 def find_material_column(ws, min_col, max_col, material_name):
@@ -146,100 +111,10 @@ def find_material_column(ws, min_col, max_col, material_name):
     return None
 
 
-def adjust_bare_row_refs(formula, old_row, new_row):
-    """Формулы таблицы используют структурные ссылки
-    ([[#This Row],[Столбец..]]) - они сами адресуются на свою строку и
-    их трогать не нужно. Но встречаются и обычные ссылки на конкретную
-    ячейку той же строки (например '...+BH7') - их нужно сдвинуть на
-    новую строку. Паттерн: 1-3 заглавные ЛАТИНСКИЕ буквы (номер колонки)
-    сразу перед числом old_row, не являющиеся частью абсолютной ссылки
-    ($E$3) и не являющиеся частью цифр внутри имени колонки таблицы
-    (Столбец... - там кириллица, латиница туда не матчится)."""
-    pattern = re.compile(r"(?<![A-Za-z0-9$])([A-Z]{1,3})" + str(old_row) + r"(?!\d)")
-    return pattern.sub(lambda m: m.group(1) + str(new_row), formula)
-
-
 def load_summary(path):
     with open(path, "r", encoding="utf-8") as f:
         data = json.load(f)
     return data
-
-
-def build_row_values(summary, report):
-    """Возвращает dict: материал (название из строки 4) -> число, которое
-    нужно вписать в соответствующую колонку. report - список строк для
-    печати (что перенесено, что пропущено и почему)."""
-    values = {}  # material_name -> накопленное значение (может суммироваться из нескольких тегов)
-
-    for entry in summary.get(u"materials", []):
-        tag = entry.get(u"tag")
-        is_stainless = bool(entry.get(u"is_stainless"))
-        layers = entry.get(u"layers", [])
-        layers_txt = u", ".join(layers)
-
-        if tag == u"unknown":
-            if layers:
-                report.append(u"  ! НЕРАСПОЗНАННЫЕ слои (не перенесены, проверьте имена): {0}".format(layers_txt))
-            continue
-
-        if is_stainless and tag in ("t", "u", "p", "rod", "l"):
-            w = entry.get(u"weight_kg", 0.0)
-            report.append(u"  - пропущено: нержавейка тег='{0}' вес={1:.2f} кг (слои: {2}) - "
-                           u"в БазаДанных3 нет колонки 'Металл нерж.', впишите вручную".format(tag, w, layers_txt))
-            continue
-
-        if tag in SHEET_MATERIAL_MAP:
-            material_name = SHEET_MATERIAL_MAP[tag]
-            sheet_count = entry.get(u"sheet_count", 0) or 0
-            if sheet_count > 0:
-                if material_name == u"Металл СТ3":
-                    qty = entry.get(u"sheets_weight_kg", 0.0)
-                    unit = u"кг (по РЕАЛЬНЫМ листам-заготовкам из раскроя)"
-                else:
-                    qty = entry.get(u"sheets_area_m2", 0.0)
-                    unit = u"м2 (по РЕАЛЬНЫМ листам-заготовкам из раскроя)"
-            else:
-                if material_name == u"Металл СТ3":
-                    qty = entry.get(u"weight_kg", 0.0)
-                    unit = u"кг (по деталям - раскрой в unroll_nest.py ещё не выполнялся)"
-                else:
-                    qty = entry.get(u"area_m2", 0.0)
-                    unit = u"м2 (по деталям - раскрой в unroll_nest.py ещё не выполнялся)"
-
-            # Сравнение толщины имеет смысл только для АКП/поликарбоната -
-            # у них толщина в мм зашита прямо в название колонки. Для "Л"
-            # (лист металла) материал в этой таблице всегда "Металл СТ3" -
-            # "3" в названии это марка стали (Ст3), а не миллиметры,
-            # сравнивать её с толщиной листа нельзя.
-            thickness = _first_layer_thickness_mm(layers) if material_name != u"Металл СТ3" else None
-            col_thickness = _column_thickness_mm(material_name) if material_name != u"Металл СТ3" else None
-            if thickness is not None and col_thickness is not None and abs(thickness - col_thickness) > 1e-6:
-                report.append(u"  ВНИМАНИЕ: слой(и) '{0}' толщиной {1} мм перенесены в колонку '{2}' "
-                               u"(толщина в названии колонки - {3} мм, другого слота под эту толщину в "
-                               u"таблице нет) - проверьте цену/материал вручную".format(
-                                   layers_txt, thickness, material_name, col_thickness))
-
-            values[material_name] = values.get(material_name, 0.0) + qty
-            report.append(u"  + тег='{0}': {1:.2f} {2} -> колонка '{3}' (слои: {4})".format(
-                tag, qty, unit, material_name, layers_txt))
-            continue
-
-        if tag in MATERIAL_MAP:
-            material_name, field = MATERIAL_MAP[tag]
-            qty = entry.get(field, 0.0)
-            values[material_name] = values.get(material_name, 0.0) + qty
-            report.append(u"  + тег='{0}': {1:.2f} -> колонка '{2}' (слои: {3})".format(
-                tag, qty, material_name, layers_txt))
-            continue
-
-        # proflist, d, triplex, sl, bolt, washer, nut и всё прочее не в картах выше
-        w = entry.get(u"weight_kg", 0.0)
-        a = entry.get(u"area_m2", 0.0)
-        report.append(u"  - пропущено: тег='{0}' (вес={1:.2f} кг, площадь={2:.2f} м2, слои: {3}) - "
-                       u"нет надёжного источника количества/колонки в БазаДанных3, впишите вручную".format(
-                           tag, w, a, layers_txt))
-
-    return values
 
 
 def _copy_style(src_cell, dst_cell):
