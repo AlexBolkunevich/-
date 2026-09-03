@@ -197,9 +197,15 @@ SUMMARY_CATEGORY_LIST = [
 TAG_SUMMARY_CATEGORY = {
     "t": u"Металл", "u": u"Металл", "p": u"Металл", "rod": u"Металл",
     "dt": u"Металл", "channel": u"Металл", "l": u"Металл", "proflist": u"Металл",
+    "stainless": u"Металл",
     "beton": u"Бетон/отсыпка",
     "akp": u"Листовые материалы", "mp": u"Листовые материалы",
     "laser": u"Резка",
+    "d": u"Дерево",
+    "triplex": u"Стекло",
+    "sl": u"Электрика/освещение",
+    "fasteners": u"Крепёж/фурнитура",
+    "paint": u"Обработка/покраска", "treatment": u"Обработка/покраска",
 }
 
 
@@ -222,11 +228,24 @@ SPEC_METAL_HELPER_COL = "L"
 # динамически (см. sheet_material_name).
 CATEGORY_LINK_MAP = {
     "beton": (u"ВБЛ (архитектурный бетон)", SPEC_COL["weight"]),
+    "stainless": (u"Металл нерж.", SPEC_COL["weight"]),
+    "fasteners": (u"Крепёж", SPEC_COL["weight"]),
 }
+# sl (светодиодная лента)/paint/treatment сюда не входят - единого названия
+# материала у заказчика нет, колонка ищется по ключевым словам (см.
+# LED_KEYWORDS/PAINT_KEYWORDS/TREATMENT_KEYWORDS) прямо в export_to_excel.py.
 SHEET_CATEGORY_PREFIX = {
     "akp": u"АКП",
     "mp": u"Поликарбонат монолитный",
 }
+
+# Материал не называется единообразно во всех файлах заказчика (у кого-то
+# "Гибкий неон LED", у кого-то могло бы быть просто "Светодиодная лента") -
+# ищем колонку по любому из ключевых слов, а не по точному имени.
+LED_KEYWORDS = (u"неон", u"светодиод", u"led")
+PAINT_KEYWORDS = (u"покраска",)
+TREATMENT_KEYWORDS = (u"обработка", u"пропитка")
+TRIPLEX_PREFIX = u"Триплекс"
 
 
 def _format_ru_number(x):
@@ -278,6 +297,62 @@ def find_column_by_prefix_and_thickness(header_texts, prefix, thickness_mm, tole
             continue
         if abs(val - thickness_mm) < tolerance:
             return col
+    return None
+
+
+def find_column_by_prefix_and_dims(header_texts, prefix, w_mm, h_mm, tolerance=0.5):
+    """Как find_column_by_prefix_and_thickness, но по ДВУМ числам (сечение
+    бруса/доски WxH) - сравнивает оба порядка (WxH и HxW), потому что в
+    имени слоя и в названии колонки размеры не всегда идут в одном и том
+    же порядке ('Брус 50х30' и 'Брус 30х50' - одно и то же сечение)."""
+    for col, text in header_texts:
+        if not text or not text.startswith(prefix):
+            continue
+        nums = re.findall(r"\d+[.,]?\d*", text[len(prefix):])
+        if len(nums) < 2:
+            continue
+        try:
+            a, b = float(nums[0].replace(u",", u".")), float(nums[1].replace(u",", u"."))
+        except ValueError:
+            continue
+        if (abs(a - w_mm) < tolerance and abs(b - h_mm) < tolerance) or \
+           (abs(a - h_mm) < tolerance and abs(b - w_mm) < tolerance):
+            return col
+    return None
+
+
+def find_triplex_column(header_texts, total_thickness_mm, tolerance=0.5):
+    """Колонки триплекса называются суммой слоёв ('Триплекс 15+15'), а не
+    одним числом толщины - обычный find_column_by_prefix_and_thickness
+    взял бы только первое число (15) вместо суммы (30). Складывает ВСЕ
+    числа после префикса и сравнивает с total_thickness_mm."""
+    for col, text in header_texts:
+        if not text or not text.startswith(TRIPLEX_PREFIX):
+            continue
+        nums = re.findall(r"\d+[.,]?\d*", text[len(TRIPLEX_PREFIX):])
+        if not nums:
+            continue
+        try:
+            total = sum(float(n.replace(u",", u".")) for n in nums)
+        except ValueError:
+            continue
+        if abs(total - total_thickness_mm) < tolerance:
+            return col
+    return None
+
+
+def find_column_by_keyword(header_texts, keywords):
+    """Первая колонка, чей текст содержит любое из keywords (без учёта
+    регистра) - для материалов без строгого единого названия у заказчика
+    (покраска/обработка/светодиодная лента - обычно один канонический
+    вариант на всё, но подписан может быть по-разному)."""
+    for col, text in header_texts:
+        if not text:
+            continue
+        low = text.lower()
+        for kw in keywords:
+            if kw.lower() in low:
+                return col
     return None
 
 

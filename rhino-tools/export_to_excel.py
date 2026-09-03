@@ -178,7 +178,14 @@ from business_material_map import (
     sheet_material_name,
     laser_cut_material_name,
     find_column_by_prefix_and_thickness,
+    find_column_by_prefix_and_dims,
+    find_triplex_column,
+    find_column_by_keyword,
     tag_summary_category,
+    LED_KEYWORDS,
+    PAINT_KEYWORDS,
+    TREATMENT_KEYWORDS,
+    TRIPLEX_PREFIX,
 )
 
 # ======================= НАСТРОЙКИ (правьте под себя) =======================
@@ -282,6 +289,7 @@ PREFIX_TAGS = [
     (u"Л", "l"),
     (u"Болт", "bolt"),
     (u"Гайка", "nut"),
+    (u"Брус", "d"),  # ДО "Б" (бетон) - иначе "Брус 50х30" совпал бы с префиксом бетона
     (u"Б", "b"),
     (u"Д", "d"),
 ]
@@ -1108,7 +1116,8 @@ def _ensure_summary_material(daily_wb, material_name, unit, tag, report):
 
 def merge_into_daily_workbook(excel, daily_path, spec_wb, code, title, qty, dims,
                                category_row_info, main_l_thickness_rows,
-                               sheet_thickness_rows, summary_by_key, report):
+                               sheet_thickness_rows, board_rows, triplex_rows,
+                               summary_by_key, report):
     """Встраивает лист спецификации (spec_wb, уже открыт этим же export_to_
     excel.py) как отдельный лист "<code>-Спецификация" в дневной расчёт
     daily_path, и дописывает НОВУЮ СТРОКУ товара в BUSINESS_TABLE_NAME - но,
@@ -1294,6 +1303,139 @@ def merge_into_daily_workbook(excel, daily_path, spec_wb, code, title, qty, dims
             mat_name, col_letter = CATEGORY_LINK_MAP[u"beton"]
             link_exact(mat_name, u"{0}{1}".format(col_letter, beton_info[u"itogo10"]), u"кг", u"beton",
                        u"бетон, вес ИТОГО+10%")
+
+        # --- Нержавейка (блок "stainless" - т/у/п/rod/l с меткой "Н") ---
+        stainless_info = category_row_info.get(u"stainless")
+        if stainless_info is not None and u"stainless" in CATEGORY_LINK_MAP:
+            mat_name, col_letter = CATEGORY_LINK_MAP[u"stainless"]
+            link_exact(mat_name, u"{0}{1}".format(col_letter, stainless_info[u"itogo10"]), u"кг", u"stainless",
+                       u"нержавейка, вес ИТОГО+10%")
+
+        # --- Крепёж (болт+шайба+гайка вместе - один блок "fasteners") ---
+        fasteners_info = category_row_info.get(u"fasteners")
+        if fasteners_info is not None and u"fasteners" in CATEGORY_LINK_MAP:
+            mat_name, col_letter = CATEGORY_LINK_MAP[u"fasteners"]
+            link_exact(mat_name, u"{0}{1}".format(col_letter, fasteners_info[u"itogo10"]), u"кг", u"fasteners",
+                       u"крепёж (болт+шайба+гайка), вес ИТОГО+10%")
+
+        # --- Светодиодная лента (тег "sl") - по суммарной длине блока,
+        # колонка ищется по ключевым словам (единого названия нет) ---
+        sl_info = category_row_info.get(u"sl")
+        if sl_info is not None:
+            sl_col = find_column_by_keyword(header_texts, LED_KEYWORDS)
+            sl_name = None
+            for c, txt in header_texts:
+                if c == sl_col:
+                    sl_name = txt
+                    break
+            if sl_name is None:
+                report.append(u"  - пропущено: светодиодная лента - в {0} нет колонки с ключевым "
+                               u"словом из {1}, впишите вручную".format(BUSINESS_TABLE_NAME, LED_KEYWORDS))
+            else:
+                link_exact(sl_name, u"E{0}".format(sl_info[u"itogo10"]), u"м.п.", u"sl",
+                           u"светодиодная лента, длина ИТОГО+10%")
+
+        # --- Покраска - по умолчанию красится вся площадь металла главного
+        # блока (та же площадь, что и у "Металл СТ3"); если у заказчика
+        # несколько вариантов покраски (2 слоя/3 слоя и т.п.) - берём ПЕРВЫЙ
+        # найденный как вариант "по умолчанию", остальные остаются для
+        # ручного выбора на случай, если конкретному товару нужен другой. ---
+        if main_info is not None:
+            paint_col = find_column_by_keyword(header_texts, PAINT_KEYWORDS)
+            paint_name = None
+            for c, txt in header_texts:
+                if c == paint_col:
+                    paint_name = txt
+                    break
+            if paint_name is None:
+                report.append(u"  - пропущено: покраска - в {0} нет колонки с ключевым словом из "
+                               u"{1}, впишите вручную".format(BUSINESS_TABLE_NAME, PAINT_KEYWORDS))
+            else:
+                link_exact(paint_name, u"D{0}".format(main_info[u"itogo10"]), u"м2", u"paint",
+                           u"покраска = площадь металла главного блока ИТОГО+10% (вариант по "
+                           u"умолчанию - если нужен другой вид покраски, впишите его вручную)")
+
+        # --- Обработка/пропитка дерева - по суммарной длине ВСЕХ досок/
+        # брусьев блока "board" (толщина/порода тут не важны - обработка
+        # обычно тарифицируется одинаково независимо от сечения) ---
+        board_info = category_row_info.get(u"board")
+        if board_info is not None:
+            treat_col = find_column_by_keyword(header_texts, TREATMENT_KEYWORDS)
+            treat_name = None
+            for c, txt in header_texts:
+                if c == treat_col:
+                    treat_name = txt
+                    break
+            if treat_name is None:
+                report.append(u"  - пропущено: обработка дерева - в {0} нет колонки с ключевым "
+                               u"словом из {1}, впишите вручную".format(BUSINESS_TABLE_NAME, TREATMENT_KEYWORDS))
+            else:
+                link_exact(treat_name, u"E{0}".format(board_info[u"itogo10"]), u"м.п.", u"treatment",
+                           u"обработка = суммарная длина досок/брусьев ИТОГО+10%")
+
+        # --- Брус/Доска по сечению - каждый отдельный размер ищет СВОЮ
+        # колонку (в отличие от АКП/Мп, для дерева обычно на каждый размер
+        # уже есть отдельная колонка - можно не ограничиваться "одним
+        # сечением на модель"). Несколько досок одного сечения - длины
+        # складываются через SUM. ---
+        board_by_dims = {}
+        for row_num, first_word, w_mm, h_mm in board_rows:
+            board_by_dims.setdefault((first_word, w_mm, h_mm), []).append(row_num)
+        for (first_word, w_mm, h_mm), row_nums in sorted(board_by_dims.items()):
+            col = find_column_by_prefix_and_dims(header_texts, first_word, w_mm, h_mm)
+            material_name = None
+            for c, txt in header_texts:
+                if c == col:
+                    material_name = txt
+                    break
+            note = u"{0} {1}x{2} мм, длина, {3} стро{4}".format(
+                first_word, w_mm, h_mm, len(row_nums), u"ка" if len(row_nums) == 1 else u"ки")
+            canon_name = material_name or u"{0} {1}x{2} мм".format(first_word, w_mm, h_mm)
+            _ensure_summary_material(daily_wb, canon_name, u"м.п.", u"d", report)
+            if col is None:
+                report.append(u"  - пропущено: '{0}' - в {1} нет колонки под это сечение, впишите "
+                               u"вручную ({2})".format(canon_name, BUSINESS_TABLE_NAME, note))
+                continue
+            if len(row_nums) == 1:
+                formula = u"={0}E{1}".format(sheet_ref_prefix, row_nums[0])
+            else:
+                formula = u"=SUM({0})".format(
+                    u",".join(u"{0}E{1}".format(sheet_ref_prefix, r) for r in row_nums))
+            biz_ws.Cells(new_row, col).Formula = formula
+            filled_cols.add(col)
+            report.append(u"  + '{0}' -> {1} ({2})".format(material_name, formula, note))
+
+        # --- Триплекс по суммарной толщине ("6+6" -> 12мм) - площадь листа ---
+        triplex_info = category_row_info.get(u"triplex")
+        if triplex_info is not None:
+            triplex_by_thickness = {}
+            for row_num, total_mm in triplex_rows:
+                if total_mm is None:
+                    continue
+                triplex_by_thickness.setdefault(total_mm, []).append(row_num)
+            for total_mm, row_nums in sorted(triplex_by_thickness.items()):
+                col = find_triplex_column(header_texts, total_mm)
+                material_name = None
+                for c, txt in header_texts:
+                    if c == col:
+                        material_name = txt
+                        break
+                note = u"суммарная толщина {0}мм, площадь, {1} стро{2}".format(
+                    total_mm, len(row_nums), u"ка" if len(row_nums) == 1 else u"ки")
+                canon_name = material_name or u"{0} {1}мм".format(TRIPLEX_PREFIX, int(total_mm))
+                _ensure_summary_material(daily_wb, canon_name, u"м2", u"triplex", report)
+                if col is None:
+                    report.append(u"  - пропущено: '{0}' - в {1} нет колонки под эту толщину, "
+                                   u"впишите вручную ({2})".format(canon_name, BUSINESS_TABLE_NAME, note))
+                    continue
+                if len(row_nums) == 1:
+                    formula = u"={0}D{1}".format(sheet_ref_prefix, row_nums[0])
+                else:
+                    formula = u"=SUM({0})".format(
+                        u",".join(u"{0}D{1}".format(sheet_ref_prefix, r) for r in row_nums))
+                biz_ws.Cells(new_row, col).Formula = formula
+                filled_cols.add(col)
+                report.append(u"  + '{0}' -> {1} ({2})".format(material_name, formula, note))
 
         # --- АКП / поликарбонат - только если в блоке ОДНА толщина ---
         for cat, prefix in ((u"akp", u"АКП"), (u"mp", u"Поликарбонат монолитный")):
@@ -1733,6 +1875,8 @@ def main():
     main_first_l_row = None  # первая строка тега "l" в блоке "main" (граница для L-формулы)
     main_l_thickness_rows = []  # [(row, thickness_mm), ...] - для резки по толщине
     sheet_thickness_rows = {u"akp": [], u"mp": []}  # cat -> [(row, thickness_mm), ...]
+    board_rows = []  # [(row, "Брус"/"Доска"/..., w_mm, h_mm), ...] - брус/доска по размеру
+    triplex_rows = []  # [(row, total_thickness_mm), ...] - триплекс по суммарной толщине ("6+6"->12)
 
     row_idx = 2
     item_no = 1
@@ -1763,6 +1907,15 @@ def main():
             elif cat in sheet_thickness_rows and r_tag == cat:
                 dims = parse_dims(row_tuple[0])
                 sheet_thickness_rows[cat].append((r_num, dims[0] if dims else None))
+            elif cat == u"board" and r_tag == u"d":
+                dims = parse_dims(row_tuple[0])
+                words = row_tuple[0].split()
+                first_word = words[0] if words else u""
+                if len(dims) >= 2:
+                    board_rows.append((r_num, first_word, dims[0], dims[1]))
+            elif cat == u"triplex" and r_tag == u"triplex":
+                dims = parse_dims(row_tuple[0])
+                triplex_rows.append((r_num, sum(dims) if dims else None))
 
         sheet.Cells(row_idx, 2).Value2 = u"ИТОГО"
         sheet.Cells(row_idx, 2).Font.Bold = True
@@ -1915,7 +2068,7 @@ def main():
     ok = merge_into_daily_workbook(
         excel, daily_path, wb, code, title, qty, dims,
         category_row_info, main_l_thickness_rows, sheet_thickness_rows,
-        summary_by_key, merge_report)
+        board_rows, triplex_rows, summary_by_key, merge_report)
     print(u"\n".join(merge_report))
     if not ok:
         print(u"Перенос в дневной расчёт НЕ выполнен (см. ошибку выше).")
