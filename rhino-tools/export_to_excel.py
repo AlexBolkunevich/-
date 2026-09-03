@@ -1014,16 +1014,23 @@ def resolve_daily_workbook_path(work_folder):
     return daily_path, True
 
 
-def _insert_table_row_before_totals(ws, tbl):
-    """НАСТОЯЩАЯ вставка строки в Excel (Rows(...).Insert) на позиции строки
-    "Итого" таблицы tbl (если она есть - ShowTotals=True) - в отличие от
-    ручного сдвига ячеек текстом (как в merge_specs_to_business.py/openpyxl),
-    сам Excel пересчитывает и поправляет ВСЕ формулы во всей книге, которые
-    ссылались на сдвинутые строки, а не только в заранее известном блоке -
-    надёжнее, но код НЕ протестирован живым Excel (см. докстринг
-    merge_into_daily_workbook). Возвращает (new_row, template_row) - новая
-    (свободная) строка для товара и строка-образец форматирования/формул
-    (последняя НАСТОЯЩАЯ строка товара, которую вставка не тронула)."""
+def _insert_table_row_at_top(ws, tbl):
+    """НАСТОЯЩАЯ вставка строки в Excel (Rows(...).Insert) СРАЗУ ПОД
+    заголовком таблицы tbl - новые товары должны появляться СВЕРХУ (так
+    решил пользователь), а не снизу перед строкой "Итого". Сам Excel при
+    этом сдвигает вниз ВСЕ существующие строки (в т.ч. пустые заготовки-
+    шаблоны без данных, если такие ещё остались) и строку "Итого" вместе с
+    ними - и пересчитывает/поправляет ВСЕ формулы во всей книге, которые
+    ссылались на сдвинутые строки, а не только в заранее известном блоке
+    (в отличие от ручного сдвига текстом, как в merge_specs_to_business.py/
+    openpyxl). Код НЕ протестирован живым Excel (см. докстринг merge_into_
+    daily_workbook). Возвращает (new_row, template_row) - новая (свободная,
+    самая верхняя) строка для товара и строка-образец форматирования/формул
+    (последняя строка таблицы ДО вставки, после сдвига - может быть как
+    настоящим товаром, так и просто пустой заготовкой с уже готовыми
+    формулами "Итого X", это неважно для копирования; None, если у таблицы
+    вообще нет ни одной строки между заголовком и "Итого" - тогда копировать
+    образец не с чего)."""
     xlShiftDown = -4121
     header_row = tbl.HeaderRowRange.Row
     first_col = tbl.Range.Column
@@ -1037,18 +1044,20 @@ def _insert_table_row_before_totals(ws, tbl):
         totals_row = None
         data_last_row = tbl.Range.Row + tbl.Range.Rows.Count - 1
 
-    template_row = data_last_row
+    top_row = header_row + 1
+    template_row_before = data_last_row if data_last_row >= top_row else None
+
+    ws.Rows(top_row).Insert(xlShiftDown)
+    new_row = top_row
+    template_row = (template_row_before + 1) if template_row_before is not None else None
 
     if has_totals:
-        ws.Rows(totals_row).Insert(xlShiftDown)
-        new_row = totals_row
         new_totals_row = totals_row + 1
         new_range = ws.Range(ws.Cells(header_row, first_col), ws.Cells(new_totals_row, last_col))
-        tbl.Resize(new_range)
     else:
-        new_row = data_last_row + 1
-        new_range = ws.Range(ws.Cells(header_row, first_col), ws.Cells(new_row, last_col))
-        tbl.Resize(new_range)
+        new_data_last_row = data_last_row + 1
+        new_range = ws.Range(ws.Cells(header_row, first_col), ws.Cells(new_data_last_row, last_col))
+    tbl.Resize(new_range)
 
     return new_row, template_row
 
@@ -1249,7 +1258,13 @@ def merge_into_daily_workbook(excel, daily_path, spec_wb, code, title, qty, dims
             report.append(u"ОШИБКА: на листе '{0}' нет таблицы '{1}'".format(BUSINESS_SHEET_NAME, BUSINESS_TABLE_NAME))
             return False
 
-        new_row, template_row = _insert_table_row_before_totals(biz_ws, tbl)
+        new_row, template_row = _insert_table_row_at_top(biz_ws, tbl)
+        if template_row is None:
+            report.append(u"ОШИБКА: в таблице '{0}' нет ни одной строки между заголовком и "
+                           u"'Итого' - не с чего скопировать формулы/оформление для новой строки. "
+                           u"Добавьте хотя бы одну строку (пусть даже пустую) в шаблон.".format(
+                               BUSINESS_TABLE_NAME))
+            return False
 
         biz_ws.Rows(template_row).Copy()
         biz_ws.Rows(new_row).PasteSpecial(Paste=xlPasteFormats)
