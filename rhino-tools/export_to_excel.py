@@ -1185,9 +1185,42 @@ def merge_into_daily_workbook(excel, daily_path, spec_wb, code, title, qty, dims
                         sheet_tab_name, BUSINESS_TABLE_NAME))
                 return False
 
+        # Копируем БЕЗ именованного аргумента After= - на некоторых конфигурациях
+        # COM-биндинга этот именованный параметр не долетает до Excel (проверено
+        # на реальном запуске: лист встаёт ПЕРЕД исходным "Спецификация", а не
+        # после последнего листа книги - штатное поведение Worksheet.Copy() без
+        # аргументов вообще, Before и After оба не заданы). Поэтому позицию не
+        # предполагаем - находим новый лист СРАВНЕНИЕМ списка имён до/после
+        # копирования (единственное имя, которого не было раньше - оно и есть
+        # свежая копия, независимо от того, куда Excel её фактически вставил и
+        # как сам её назвал при коллизии имён с уже существующим "Спецификация"
+        # в дневном расчёте).
+        names_before = set(daily_wb.Worksheets(i).Name for i in range(1, daily_wb.Worksheets.Count + 1))
         spec_sheet_src = spec_wb.Worksheets(u"Спецификация")
-        spec_sheet_src.Copy(After=daily_wb.Worksheets(daily_wb.Worksheets.Count))
-        copied_sheet = daily_wb.Worksheets(daily_wb.Worksheets.Count)
+        spec_sheet_src.Copy()
+        names_after = [daily_wb.Worksheets(i).Name for i in range(1, daily_wb.Worksheets.Count + 1)]
+        new_names = [n for n in names_after if n not in names_before]
+        if len(new_names) != 1:
+            report.append(u"ОШИБКА: не удалось однозначно определить только что скопированный лист "
+                           u"(новых имён после копирования: {0}) - перенос отменён, ничего не "
+                           u"переименовано и не записано".format(new_names))
+            return False
+        copied_sheet = daily_wb.Worksheets(new_names[0])
+
+        # Проверка на всякий случай: свежая копия обязана начинаться с той же
+        # шапки, что пишет main() (столбец A, строка 1 = "№.") - если это не
+        # так, скопировался НЕ тот лист (например лист-заглушка "Спецификация"
+        # из самого шаблона, а не реальная спецификация) - лучше явная ошибка
+        # здесь, чем формулы в БазаДанных3, тихо ссылающиеся на чужие данные.
+        first_cell = copied_sheet.Cells(1, 1).Value2
+        if not (isinstance(first_cell, _TEXT_TYPES) and first_cell.strip() == u"№"):
+            report.append(
+                u"ОШИБКА: скопированный лист не похож на спецификацию (ячейка A1 = {0!r}, "
+                u"ожидалось '№') - похоже, скопировался не тот лист. Перенос отменён, "
+                u"лист-копия оставлен в книге как есть для разбора (не переименован, не "
+                u"удалён) - откройте книгу и проверьте, что там оказалось.".format(first_cell))
+            return False
+
         copied_sheet.Name = sheet_tab_name
 
         biz_ws = None
